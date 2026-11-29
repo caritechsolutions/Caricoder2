@@ -15,6 +15,16 @@ alone points at. A channel's own page shows its source address.
 - 224.2.2.3:2000: 110.11's CI-2, which decrypts what comes in from
   224.2.2.2:2000. The signal that matters for it is 110.15's.
 - 224.2.2.2:2001: 110.16's MPTS output, which is off.
+- 224.2.2.2, ports 3002 to 3030: 110.16's single-channel outputs (its
+  Output page, 29 Nov 2026), one channel a port, about 3 Mb/s each, null
+  packets removed: 3002 cnnus, 3004 animp, 3006 cartn, 3008 cartoonito,
+  3010 discovsci, 3012 discovtur, 3014 foxs2, 3016 wplg-abc, 3018
+  wfor-cbs, 3020 WSVN (Fox), 3022 wtvj-nbc, 3024 hgtv, 3026 foxsoc, 3028
+  disney, 3030 nickjr. 3032 is off. On the wire nickjr's packets come
+  from 192.168.1.14. See ird-110-16.md.
+- One of these ports failing, the others fine: that channel on the
+  satellite or its decryption in 110.16. All of 3002 to 3030 together:
+  110.16 (its tuner, its signal, or the receiver itself).
 - All channels of one of these addresses failing together, the others
   fine: that IRD or its tuner. 224.100.1.5 and 224.100.1.6 together: their
   shared transponder, the dish, the LNB or rain. Everything from the dish
