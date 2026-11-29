@@ -54,6 +54,10 @@ alone points at. A channel's own page shows its source address.
   over" in its log is their server, and one such line now and then is
   expected.
 - liveandlouder: SRT from 190.213.5.2, passed through without transcoding.
+- newproxy.vidivu.tv: a Flussonic of ours in the cloud. CBCTV8, sm1 and
+  travel264 are read from it by SRT, and some channels are pushed to it.
+  A fault on what comes from it alone: that cloud server or the internet
+  path, not the dish.
 - A fault on one of these alone: that provider or the internet path. All
   of them together with the IRD channels fine: our internet connection.
 - A playlist source is about three segments behind live by design, and
@@ -69,3 +73,10 @@ alone points at. A channel's own page shows its source address.
   are being lost now and by which program.
 - A channel that was moved from Flussonic keeps its name; in Flussonic's
   configuration it is marked "disabled".
+
+## Not in use
+
+- 224.2.2.2:35500 and :35501 (espncar_input, espn2_input) and
+  224.9.9.9:30500 (france, french_test) are switched off in Flussonic and
+  not needed: the ESPN channels read 110.15's output (224.2.2.2:2000).
+- 192.168.110.50 as a source: to be left out of account.
