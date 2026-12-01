@@ -1,0 +1,19 @@
+# caripack: CMAF packager and timeshift recorder.
+# Installed by install.sh; the channels are in /etc/caripack/caripack.conf.
+[Unit]
+Description=caripack (CMAF packager and timeshift recorder)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=caripack
+Group=caripack
+ExecStart=/usr/local/bin/caripack serve --config /etc/caripack/caripack.conf
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
