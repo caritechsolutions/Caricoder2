@@ -22,7 +22,7 @@
 
 #include "log.h"
 
-#define CARIPACK_VERSION "0.1.1"
+#define CARIPACK_VERSION "0.1.2"
 
 struct pack g_pack;
 

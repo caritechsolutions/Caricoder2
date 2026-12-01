@@ -794,6 +794,12 @@ static void ts_packet(struct channel *c, const uint8_t *p)
         if (t->pid != pid) continue;
         if (t->cc >= 0 && cc == t->cc) return;                         /* duplicate */
         if (t->cc >= 0 && cc != ((t->cc + 1) & 15)) {
+            /* what exactly went missing, for telling a lost datagram (7 packets, every
+             * track at once) from a fault in one stream of the source */
+            bool flagged = (afc & 2) && p[4] > 0 && (p[5] & 0x80);
+            int missing = (cc - t->cc - 1) & 15;
+            log_info("%s: %s (pid %d) skipped %d packet(s) or more: counter %d then %d%s", c->name, t->name, pid, missing,
+                     t->cc, cc, flagged ? " (the source marked a discontinuity here)" : "");
             c->cc_errors++;
             t->pes_open = false;                                      /* this unit is broken */
             /* a hole in either kind of track would leave sound and picture out of step: start cleanly */
