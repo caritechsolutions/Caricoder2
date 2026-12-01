@@ -64,6 +64,19 @@ class Pack:
             return []
         return [[int(x) for x in l.split()] for l in open(path) if l.strip()]
 
+def send_fast(path, speed):
+    """The whole file at `speed` times real time: a burst the receiver must not lose any of."""
+    data = open(path, 'rb').read()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rate = len(data) / 28.0 * speed
+    t0 = time.time(); sent = 0
+    for i in range(0, len(data) - 1315, 1316):
+        s.sendto(data[i:i + 1316], ('127.0.0.1', UDP))
+        sent += 1316
+        ahead = sent / rate - (time.time() - t0)
+        if ahead > 0.002:
+            time.sleep(ahead)
+
 def send(path, seconds=None, drop=None):
     """Plays a .ts file to the packager in real time. drop=(start_packet, count) loses packets."""
     if drop is None:
@@ -232,7 +245,20 @@ def t_clear_and_retention(binary):
     finally:
         pk.stop()
 
-TESTS = [t_record_and_play, t_restart_continues, t_packet_loss_cuts_cleanly, t_hevc, t_clear_and_retention]
+def t_burst_is_not_lost(binary):
+    src = make_source('h264')
+    pk = Pack(binary)
+    try:
+        send_fast(src, 6)
+        time.sleep(2)
+        st = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{PORT}/status').read())['channels'][0]
+        check(st['lost_packets'] == 0 and st['queue_dropped'] == 0, f'packets lost in a burst: {st}')
+        rows = pk.rows()
+        check(len(rows) >= 5 and sum(r[6] for r in rows[1:]) == 0, f'a burst broke the recording: {rows}')
+    finally:
+        pk.stop()
+
+TESTS = [t_record_and_play, t_burst_is_not_lost, t_restart_continues, t_packet_loss_cuts_cleanly, t_hevc, t_clear_and_retention]
 
 def main():
     want = sys.argv[1:]

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
@@ -818,48 +819,130 @@ static void ts_packet(struct channel *c, const uint8_t *p)
     }
 }
 
-void *chan_thread(void *arg)
+/* ---- receiving ---------------------------------------------------------- */
+#define RXQ_BYTES (32u * 1024 * 1024)
+
+static void rxq_put(struct channel *c, const uint8_t *d, size_t n)
+{
+    pthread_mutex_lock(&c->rx_lock);
+    if (c->rx_used + n + 2 > c->rx_cap) {
+        c->queue_dropped++;
+    } else {
+        uint8_t h[2] = { (uint8_t)(n >> 8), (uint8_t)n };
+        for (int k = 0; k < 2; k++) { c->rxq[c->rx_w] = h[k]; c->rx_w = (c->rx_w + 1) % c->rx_cap; }
+        size_t first = c->rx_cap - c->rx_w < n ? c->rx_cap - c->rx_w : n;
+        memcpy(c->rxq + c->rx_w, d, first);
+        memcpy(c->rxq, d + first, n - first);
+        c->rx_w = (c->rx_w + n) % c->rx_cap;
+        c->rx_used += n + 2;
+        if (c->rx_used > c->rx_peak) c->rx_peak = c->rx_used;
+        pthread_cond_signal(&c->rx_cv);
+    }
+    pthread_mutex_unlock(&c->rx_lock);
+}
+
+/* One datagram into d (65536 bytes); 0 after waiting half a second for nothing. */
+static size_t rxq_get(struct channel *c, uint8_t *d)
+{
+    size_t n = 0;
+    pthread_mutex_lock(&c->rx_lock);
+    if (c->rx_used == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 500000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&c->rx_cv, &c->rx_lock, &ts);
+    }
+    if (c->rx_used >= 2) {
+        n = (size_t)c->rxq[c->rx_r] << 8; c->rx_r = (c->rx_r + 1) % c->rx_cap;
+        n |= c->rxq[c->rx_r]; c->rx_r = (c->rx_r + 1) % c->rx_cap;
+        size_t first = c->rx_cap - c->rx_r < n ? c->rx_cap - c->rx_r : n;
+        memcpy(d, c->rxq + c->rx_r, first);
+        memcpy(d + first, c->rxq, n - first);
+        c->rx_r = (c->rx_r + n) % c->rx_cap;
+        c->rx_used -= n + 2;
+    }
+    pthread_mutex_unlock(&c->rx_lock);
+    return n;
+}
+
+static void *rx_thread(void *arg)
 {
     struct channel *c = arg;
-    c->pat_asm = calloc(1, sizeof(struct section_asm));
-    for (int i = 0; i < MAX_PROGS; i++) c->pmt_asm[i] = calloc(1, sizeof(struct section_asm));
-
     char err[256];
     struct udp_addr a;
     struct udp_join j;
     int fd = -1;
     if (udp_parse(c->input, &a, err, sizeof err) != 0) { note(c, "input: %s", err); return NULL; }
-    if (a.bufsize == 0) a.bufsize = 8 * 1024 * 1024;
-    int64_t last_min = 0, last_rx = 0;
+    if (a.bufsize == 0) a.bufsize = 16 * 1024 * 1024;
+    int64_t last_rx = 0;
     uint8_t dg[65536];
     while (!g_pack.stop) {
         if (fd < 0) {
             fd = udp_open_rx_join(&a, &j, err, sizeof err);
             if (fd < 0) { note(c, "input: %s", err); sleep(2); continue; }
+            int got = 0; socklen_t gl = sizeof got;
+            if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &got, &gl) == 0) c->rcvbuf = got;
+            if (got < 4 * 1024 * 1024)
+                log_warn("%s: the socket buffer is only %d kB (net.core.rmem_max limits it): bursts may be lost", c->name, got / 1024);
         }
         struct pollfd pf = { fd, POLLIN, 0 };
         int r = poll(&pf, 1, 500);
         int64_t now_ns = clock_now_ns();
         if (r > 0) {
-            ssize_t n = recv(fd, dg, sizeof dg, 0);
+            struct iovec iov = { dg, sizeof dg };
+            char ctl[64];
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl };
+            ssize_t n = recvmsg(fd, &m, 0);
             if (n > 0) {
-                const uint8_t *d = dg;
-                if (n >= 12 + 188 && (d[0] & 0xC0) == 0x80 && d[0] != 0x47 && d[12] == 0x47) { d += 12; n -= 12; }   /* RTP */
-                for (ssize_t i = 0; i + 188 <= n; i += 188) {
-                    if (d[i] != 0x47) continue;
-                    c->packets++;
-                    ts_packet(c, d + i);
-                }
+                for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+                    if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SO_RXQ_OVFL) {
+                        uint32_t v; memcpy(&v, CMSG_DATA(h), sizeof v);
+                        c->sock_dropped = v;
+                    }
+                rxq_put(c, dg, (size_t)n);
                 last_rx = now_ns;
                 c->last_rx_ns = now_ns;
             }
         } else {
             udp_join_tick(&j, fd, last_rx, now_ns);
-            if (c->running && last_rx && now_ns - last_rx > 5000000000LL) run_reset(c, "the input stopped");
+        }
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+void *chan_thread(void *arg)
+{
+    struct channel *c = arg;
+    c->pat_asm = calloc(1, sizeof(struct section_asm));
+    for (int i = 0; i < MAX_PROGS; i++) c->pmt_asm[i] = calloc(1, sizeof(struct section_asm));
+    pthread_mutex_init(&c->rx_lock, NULL);
+    pthread_cond_init(&c->rx_cv, NULL);
+    c->rx_cap = RXQ_BYTES;
+    c->rxq = malloc(c->rx_cap);
+    pthread_create(&c->rx_th, NULL, rx_thread, c);
+
+    int64_t last_min = 0;
+    uint8_t *dg = malloc(65536);
+    while (!g_pack.stop) {
+        ssize_t n = (ssize_t)rxq_get(c, dg);
+        if (n > 0) {
+            const uint8_t *d = dg;
+            if (n >= 12 + 188 && (d[0] & 0xC0) == 0x80 && d[0] != 0x47 && d[12] == 0x47) { d += 12; n -= 12; }   /* RTP */
+            for (ssize_t i = 0; i + 188 <= n; i += 188) {
+                if (d[i] != 0x47) continue;
+                c->packets++;
+                ts_packet(c, d + i);
+            }
+        } else {
+            int64_t last = c->last_rx_ns;
+            if (c->running && last && clock_now_ns() - last > 5000000000LL) run_reset(c, "the input stopped");
         }
         int64_t ms = now_ms();
         if (ms - last_min > 60000) { last_min = ms; chan_retention(c, ms); }
     }
-    if (fd >= 0) close(fd);
+    pthread_join(c->rx_th, NULL);
+    free(dg);
     return NULL;
 }

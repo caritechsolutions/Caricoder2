@@ -146,6 +146,14 @@ struct channel {
     int64_t master_last_dts;
     /* statistics */
     uint64_t packets, cc_errors, chunks, gaps;
+    /* receiving: a thread of its own takes datagrams off the socket into this queue,
+     * so that nothing the packaging does (disk, encryption) can make the socket overflow */
+    pthread_t rx_th;
+    pthread_mutex_t rx_lock; pthread_cond_t rx_cv;
+    uint8_t *rxq; size_t rx_cap, rx_r, rx_w, rx_used, rx_peak;
+    uint64_t sock_dropped;          /* datagrams the kernel threw away: socket buffer full */
+    uint64_t queue_dropped;         /* datagrams this queue had no room for */
+    int rcvbuf;                     /* the socket buffer the kernel granted, bytes */
     int64_t last_rx_ns;
     char note[160];
     uint8_t key[16]; int keyday;

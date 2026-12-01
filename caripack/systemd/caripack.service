@@ -10,6 +10,9 @@ Type=simple
 User=caripack
 Group=caripack
 ExecStart=/usr/local/bin/caripack serve --config /etc/caripack/caripack.conf
+# lets the input sockets have large buffers whatever net.core.rmem_max says
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 Restart=always
 RestartSec=2
 TimeoutStopSec=20

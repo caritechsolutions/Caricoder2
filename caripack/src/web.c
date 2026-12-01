@@ -182,11 +182,13 @@ static void status(const struct http_req *q, struct http_resp *r)
         for (int k = 0; k < c->n_tr; k++) bytes += c->tr[k].bytes;
         buf_printf(&b, "%s{\"name\":\"%s\",\"input\":\"%s\",\"recording\":%s,\"encrypted\":%s,\"keep_hours\":%d,"
                    "\"chunks\":%d,\"held_seconds\":%lld,\"behind_seconds\":%.1f,\"tracks\":%d,\"breaks\":%llu,"
-                   "\"lost_packets\":%llu,\"input_idle_seconds\":%.1f,\"bytes_written\":%llu,\"note\":\"%s\"}",
+                   "\"lost_packets\":%llu,\"socket_dropped\":%llu,\"queue_dropped\":%llu,\"queue_peak_kb\":%zu,"
+                   "\"socket_buffer_kb\":%d,\"input_idle_seconds\":%.1f,\"bytes_written\":%llu,\"note\":\"%s\"}",
                    i ? "," : "", c->name, c->input, (last && now - last < 4000LL * c->chunk_s) ? "true" : "false",
                    c->encrypt ? "true" : "false", c->hours, c->n_rows, (long long)((last - first) / 1000),
                    last ? (now - last) / 1000.0 : -1.0, c->n_tr, (unsigned long long)c->gaps,
-                   (unsigned long long)c->cc_errors, c->last_rx_ns ? (now_ns - c->last_rx_ns) / 1e9 : -1.0,
+                   (unsigned long long)c->cc_errors, (unsigned long long)c->sock_dropped, (unsigned long long)c->queue_dropped,
+                   c->rx_peak / 1024, c->rcvbuf / 1024, c->last_rx_ns ? (now_ns - c->last_rx_ns) / 1e9 : -1.0,
                    (unsigned long long)bytes, c->note);
         pthread_mutex_unlock(&c->lock);
     }
