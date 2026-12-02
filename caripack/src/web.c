@@ -108,6 +108,8 @@ static bool media_playlist(const struct channel *c, const struct range *g, const
     buf_printf(b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%u\n#EXT-X-MEDIA-SEQUENCE:%u\n", target, first->seq);
     buf_printf(b, "#EXT-X-DISCONTINUITY-SEQUENCE:%u\n#EXT-X-INDEPENDENT-SEGMENTS\n", first->dseq);
     if (!g->sliding) buf_printf(b, "#EXT-X-PLAYLIST-TYPE:%s\n", g->growing ? "EVENT" : "VOD");
+    /* start-over: begin at the start asked for, not at the live edge */
+    if (!g->sliding && g->growing) buf_str(b, "#EXT-X-START:TIME-OFFSET=0\n");
     int layout = -1;
     bool keyed = false;
     for (int i = g->from; i < g->to; i++) {
@@ -146,6 +148,7 @@ static bool master_playlist(const struct channel *c, const struct range *g, stru
     const struct ltrack *audio = NULL;
     for (int i = 0; i < l->n; i++) if (l->t[i].kind == TK_AAC) audio = &l->t[i];
     buf_str(b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    if (!g->sliding && g->growing) buf_str(b, "#EXT-X-START:TIME-OFFSET=0\n");
     if (audio)
         buf_printf(b, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"%d\",URI=\"%s.m3u8\"\n",
                    audio->channels, audio->name);

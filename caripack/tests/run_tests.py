@@ -138,6 +138,8 @@ def t_record_and_play(binary):
         check(561 <= na <= 564, f'expected about 562 audio frames in 12 seconds, got {na}')
         grow = get(f'from-{s}/v1.m3u8').decode()
         check('PLAYLIST-TYPE:EVENT' in grow and '#EXT-X-ENDLIST' not in grow, grow)
+        check('#EXT-X-START:TIME-OFFSET=0' in grow and '#EXT-X-START' in get(f'from-{s}/master.m3u8').decode(), 'start-over must begin at its start')
+        check('#EXT-X-START' not in get('live/v0.m3u8').decode() and '#EXT-X-START' not in pl, 'only start-over carries a start tag')
         # stored chunks are encrypted: no box names in the clear
         seq = rows[2][0]; hour = rows[2][1] // 3600000
         raw = open(os.path.join(pk.dir, 'test', 'v0', str(hour), f'{seq}.m4s'), 'rb').read()
