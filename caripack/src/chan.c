@@ -511,6 +511,12 @@ static void publish(struct channel *c)
             c->rows = realloc(c->rows, sizeof *c->rows * (size_t)c->cap_rows);
         }
         c->rows[c->n_rows++] = r;
+        if (g_pack.n_announce) {
+            struct buf ab = { 0 };
+            for (int i = 0; i < c->n_tr; i++) buf_printf(&ab, "%s c/%s/%lld/%u.m4s\n", c->name, c->tr[i].name, (long long)(start / 3600000LL), seq);
+            buf_u8(&ab, 0);
+            announce_chunk((char *)ab.d);
+        }
         c->next_seq = seq + 1;
         c->chunks++;
         c->disk_bytes += wrote;

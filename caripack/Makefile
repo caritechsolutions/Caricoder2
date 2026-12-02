@@ -17,7 +17,7 @@ CPPFLAGS += -D_GNU_SOURCE -I../caricoder3/src
 LDLIBS   = -lcrypto -lpthread -lm
 
 C3  = ../caricoder3/src
-SRC = src/main.c src/chan.c src/web.c src/fmp4.c src/codec.c \
+SRC = src/main.c src/chan.c src/web.c src/fmp4.c src/codec.c src/announce.c \
       $(C3)/psi.c $(C3)/crc32.c $(C3)/udp.c $(C3)/log.c $(C3)/clock.c $(C3)/http.c
 HDR = src/pack.h src/page.inc
 

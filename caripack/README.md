@@ -41,6 +41,10 @@ channel hbo udp://239.10.10.1:5000 hours=24
 | `/NAME/k/DAY.key` | the key of a day |
 | `/health` | `ok` while the service is up |
 
+## Edges
+
+`announce http://EDGE:8844` (an edge's status port; the line may repeat) tells that edge about each chunk as it is written, so it is in the edge's cache before the first viewer asks. An edge that does not answer never holds up the recording. Once viewers come through edges, the packager's stream port should not be reachable from the internet at all.
+
 ## Status page
 
 `http://SERVER:8561/` shows every channel: recording or not, input bit rate, how much video is held against what it keeps, size on disk, size per hour and at full keep, breaks and lost packets, renditions, and the disk. `http://SERVER:8561/status` is the same as JSON.

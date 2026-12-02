@@ -1,0 +1,20 @@
+# cariedge: the edge of the CARI-IPTV delivery chain.
+# Installed by install.sh; settings are in /etc/cariedge/cariedge.conf.
+[Unit]
+Description=cariedge (stream edge: token check, cache, HTTPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cariedge
+Group=cariedge
+ExecStart=/usr/local/bin/cariedge serve --config /etc/cariedge/cariedge.conf
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+LimitNOFILE=65536
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""cariedge tests. A real caripack records a generated stream; a stand-in middleware
+answers the edges' reports; one edge sits beside the packager and a second fetches
+from the first. ffmpeg is the test instrument (never part of the product)."""
+import base64, hashlib, hmac, http.client, http.server, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+PACK = os.path.join(ROOT, '..', 'caripack', 'caripack')
+BINARIES = [os.path.join(ROOT, 'cariedge-asan'), os.path.join(ROOT, 'cariedge')]
+WORK = tempfile.mkdtemp(prefix='cariedge-test-')
+P_PORT, P_ADMIN, UDP, MW, E1, E2 = 18660, 18661, 15020, 18665, 18670, 18680
+KEY = bytes(range(32))
+failures = []
+NOVERIFY = ssl.create_default_context(); NOVERIFY.check_hostname = False; NOVERIFY.verify_mode = ssl.CERT_NONE
+
+def sh(cmd, **kw): return subprocess.run(cmd, capture_output=True, text=True, **kw)
+def check(cond, msg):
+    if not cond: raise AssertionError(msg if isinstance(msg, str) else repr(msg))
+
+def b64(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+def token(scope='test', uid=7, cc='BB', life=600, key=KEY, kid='k1', iat=None):
+    now = int(time.time()) if iat is None else iat
+    msg = f'{kid}.{now}.{now + life}.{uid}.{cc}.{scope}.{b64(os.urandom(9))}'
+    return msg + '.' + b64(hmac.new(key, msg.encode(), hashlib.sha256).digest())
+
+def get(port, path, headers=None, method='GET', body=None):
+    c = http.client.HTTPSConnection('127.0.0.1', port, context=NOVERIFY, timeout=15)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse(); d = r.read(); c.close()
+    return r.status, d, dict(r.getheaders())
+def plain(port, path, headers=None, method='GET', body=None):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse(); d = r.read(); c.close()
+    return r.status, d
+
+# ---------------------------------------------------------------- the stand-in middleware
+class Middleware:
+    def __init__(self):
+        self.reports = {}; self.revoked = []; self.cert = None; self.bad_auth = 0
+        mw = self
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                auth = self.headers.get('Authorization', '')
+                eid = auth[7:].split(':')[0] if auth.startswith('Bearer ') else ''
+                if self.path != '/api/v1/edge/report' or auth != f'Bearer {eid}:secret-{eid}':
+                    mw.bad_auth += 1
+                    self.send_response(401); self.end_headers(); return
+                rep = json.loads(body)
+                mw.reports[eid] = rep
+                out = {'ok': True, 'interval': 2, 'keys': [{'kid': 'k1', 'key': KEY.hex()}], 'revoked': mw.revoked,
+                       'parent': f'https://127.0.0.1:{E1}' if eid == '2' else '', 'children': [f'https://127.0.0.1:{E2}'] if eid == '1' else []}
+                if mw.cert and rep.get('cert_sha') != mw.cert['sha']: out['cert'] = mw.cert
+                data = json.dumps(out).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Transfer-Encoding', 'chunked'); self.end_headers()      # as PHP behind nginx answers
+                self.wfile.write(b'%x\r\n' % len(data) + data + b'\r\n0\r\n\r\n')
+        self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', MW), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+    def stop(self): self.srv.shutdown(); self.srv.server_close()
+
+class Proc:
+    def __init__(self, cmd, log):
+        self.log = open(os.path.join(WORK, log), 'a')
+        env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:abort_on_error=1')
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=self.log, env=env)
+    def stop(self, expect=0):
+        self.p.send_signal(signal.SIGTERM)
+        try: rc = self.p.wait(timeout=15)
+        except subprocess.TimeoutExpired: self.p.kill(); rc = -9
+        check(rc == expect, f'{self.log.name}: exited with {rc}')
+
+def edge(binary, n, port, extra=''):
+    d = os.path.join(WORK, f'cache{n}')
+    conf = os.path.join(WORK, f'edge{n}.conf')
+    open(conf, 'w').write(f'name edge{n}\nport {port}\nbind 127.0.0.1\ncache_dir {d}\ncache_gb 1\nkeep_hours 2\n'
+                          f'middleware http://127.0.0.1:{MW}\nedge_id {n}\nedge_secret secret-{n}\nverify no\n'
+                          f'cert {WORK}/e{n}-cert.pem\nkey {WORK}/e{n}-key.pem\n{extra}')
+    p = Proc([binary, 'serve', '--config', conf], f'edge{n}.log')
+    for _ in range(100):
+        try:
+            if json.loads(plain(port + 1, '/status')[1])['keys']: break
+        except Exception: pass
+        time.sleep(0.1)
+    return p, d
+
+def status(port): return json.loads(plain(port + 1, '/status')[1])
+
+def make_source():
+    path = os.path.join(WORK, 'src.ts')
+    if os.path.exists(path): return path
+    r = sh(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+            '-t', '32', '-filter_complex', '[0:v]split=2[a][b];[b]scale=320:180[b2]', '-map', '[a]', '-map', '[b2]', '-map', '1:a',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-sc_threshold', '0', '-bf', '2', '-g', '50', '-keyint_min', '50', '-b:v:0', '900k', '-b:v:1', '300k',
+            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-program', 'program_num=1:st=0:st=2', '-program', 'program_num=2:st=1:st=2',
+            '-f', 'mpegts', path])
+    assert r.returncode == 0, r.stderr
+    return path
+
+def record():
+    """A packager with about 28 seconds recorded; returns (process, index rows)."""
+    shutil.rmtree(os.path.join(WORK, 'rec'), ignore_errors=True)
+    conf = os.path.join(WORK, 'pack.conf')
+    open(conf, 'w').write(f'dir {WORK}/rec\nport {P_PORT}\nbind 127.0.0.1\nchannel test udp://127.0.0.1:{UDP} hours=1\nchannel other udp://127.0.0.1:{UDP + 1} hours=1\nannounce http://127.0.0.1:{E1 + 1}\n')
+    p = Proc([PACK, 'serve', '--config', conf], 'pack.log')
+    time.sleep(0.5)
+    sh(['ffmpeg', '-v', 'error', '-re', '-i', make_source(), '-map', '0', '-c', 'copy', '-f', 'mpegts', f'udp://127.0.0.1:{UDP}?pkt_size=1316'], timeout=90)
+    time.sleep(1.5)
+    rows = [[int(x) for x in l.split()] for l in open(os.path.join(WORK, 'rec', 'test', 'index.txt')) if l.strip()]
+    assert len(rows) >= 6, rows
+    return p, rows
+
+def chunk_path(row, track='v0'): return f'c/{track}/{row[1] // 3600000}/{row[0]}.m4s'
+
+# ---------------------------------------------------------------- the test
+def t_all(binary, pack, rows, mw):
+    for n in (1, 2):
+        shutil.rmtree(os.path.join(WORK, f'cache{n}'), ignore_errors=True)
+        for f in (f'e{n}-cert.pem', f'e{n}-key.pem'):
+            if os.path.exists(os.path.join(WORK, f)): os.remove(os.path.join(WORK, f))
+    mw.reports.clear(); mw.revoked = []; mw.cert = None
+    e1, d1 = edge(binary, 1, E1, f'origin http://127.0.0.1:{P_PORT}\nsweep_seconds 2\n')
+    e2, d2 = edge(binary, 2, E2)
+    try:
+        s, e = rows[1][1] // 1000, (rows[4][1] + rows[4][2]) // 1000
+        t = token()
+        # --- tokens
+        check(get(E1, f'/t/{t}/test/live/master.m3u8')[0] == 200, 'a valid token was refused')
+        for bad, why in ((token(key=b'x' * 32), 'wrong key'), (token(life=-5), 'expired'), (token(scope='other'), 'another channel'),
+                         (token(kid='zz'), 'unknown key'), (t[:-3] + 'AAA', 'tampered'), ('nonsense', 'nonsense'),
+                         (token(iat=int(time.time()) + 4000), 'issued in the future')):
+            st = get(E1, f'/t/{bad}/test/live/master.m3u8')[0]
+            check(st == 403, f'{why}: expected 403, got {st}')
+        check(get(E1, '/test/live/master.m3u8')[0] == 404 and get(E1, f'/t/{t}/test/../other/live/master.m3u8')[0] in (403, 404), 'no token, no stream')
+        check(get(E1, '/health')[1] == b'ok\n' and get(E1, '/status')[0] == 404, 'the viewer port gives away nothing else')
+        check(get(E1, f'/t/{t}/test/live/master.m3u8', method='OPTIONS')[0] == 204, 'CORS preflight')
+        hd = get(E1, f'/t/{t}/test/live/master.m3u8')[2]
+        check(hd.get('Access-Control-Allow-Origin') == '*', 'CORS header')
+
+        # --- what is served is what the packager has
+        orig = urllib.request.urlopen(f'http://127.0.0.1:{P_PORT}/test/{chunk_path(rows[2])}').read()
+        before = status(E1)
+        st, got, hdr = get(E1, f'/t/{t}/test/{chunk_path(rows[2])}')
+        check(st == 200 and got == orig and 'immutable' in hdr['Cache-Control'], 'chunk through the edge differs')
+        check(os.path.getsize(os.path.join(d1, 'test', chunk_path(rows[2]))) == len(orig), 'chunk not stored')
+        get(E1, f'/t/{token(uid=8)}/test/{chunk_path(rows[2])}')
+        after = status(E1)
+        check(after['upstream_fetches'] == before['upstream_fetches'] + 1 and after['hits'] >= before['hits'] + 1, f'second viewer was not served from the cache: {before} {after}')
+        key = get(E1, f'/t/{t}/test/k/{rows[1][4]}.key')
+        check(key[0] == 200 and len(key[1]) == 16 and 'no-store' in key[2]['Cache-Control'], 'key')
+        check(not any('key' in f for _, _, fs in os.walk(d1) for f in fs), 'a key was written to the cache on disk')
+        check(get(E1, f'/t/{t}/test/c/v0/1/999999.m4s')[0] == 404, 'a chunk that does not exist')
+
+        # --- many viewers, one fetch
+        before = status(E1)['upstream_fetches']
+        res = []
+        ths = [threading.Thread(target=lambda: res.append(get(E1, f'/t/{token(uid=100 + i)}/test/{chunk_path(rows[3])}'))) for i in range(40)]
+        [x.start() for x in ths]; [x.join() for x in ths]
+        check(all(r[0] == 200 and len(r[1]) == len(res[0][1]) for r in res), 'not everyone got the chunk')
+        check(status(E1)['upstream_fetches'] == before + 1, f"40 viewers caused {status(E1)['upstream_fetches'] - before} fetches")
+
+        # --- several requests on one connection
+        c = http.client.HTTPSConnection('127.0.0.1', E1, context=NOVERIFY, timeout=10)
+        for i in range(5):
+            c.request('GET', f'/t/{t}/test/live/v0.m3u8'); r = c.getresponse(); check(r.status == 200 and b'#EXTM3U' in r.read(), 'keep-alive')
+        c.close()
+
+        # --- a second edge fed by the first: a whole programme plays through it
+        r = sh(['ffmpeg', '-v', 'error', '-i', f'https://127.0.0.1:{E2}/t/{token(uid=9, cc="TT")}/test/{s}-{e}/master.m3u8', '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], timeout=120)
+        check(r.returncode == 0 and not r.stderr.strip(), f'playback through the second edge: {r.stderr[:300]}')
+        check(os.path.exists(os.path.join(d2, 'test', chunk_path(rows[2]))), 'the second edge did not keep what it served')
+        time.sleep(2.5)
+        rep = mw.reports.get('2')
+        check(rep and rep['sessions'] >= 1 and rep['channels'].get('test', 0) >= 1 and rep['countries'].get('TT', 0) >= 1, f'report of the second edge: {rep}')
+        check(mw.reports['1']['sessions'] >= 1 and 'XX' not in mw.reports['1']['countries'], f"edges are not counted as viewers: {mw.reports['1']}")
+        check(mw.bad_auth == 0, 'an edge reported with the wrong credential')
+
+        # --- announcements: fetched ahead of viewers, and passed down
+        fresh = chunk_path(rows[5])
+        check(not os.path.exists(os.path.join(d1, 'test', fresh)), 'test set-up: chunk already cached')
+        get(E2, f'/t/{token(uid=9)}/test/live/v0.m3u8')            # the channel is being watched on both
+        body = f'test {fresh}\ntest {chunk_path(rows[5], "a0")}\nother c/v0/1/1.m4s\nbad ../../etc/passwd\n'
+        check(plain(E1 + 1, '/announce', method='POST', body=body)[0] == 200, 'announce')
+        for _ in range(50):
+            if os.path.exists(os.path.join(d2, 'test', fresh)): break
+            time.sleep(0.1)
+        check(os.path.exists(os.path.join(d1, 'test', fresh)) and os.path.exists(os.path.join(d2, 'test', fresh)), 'an announced chunk was not fetched ahead')
+        check(not os.path.exists(os.path.join(d1, 'other')), 'a channel nobody watches was fetched ahead')
+        check(status(E1)['prefetched'] >= 2 and status(E2)['prefetched'] >= 1, 'prefetch counters')
+        before = status(E2)['upstream_fetches']
+        check(get(E2, f'/t/{token(uid=9)}/test/{fresh}')[0] == 200 and status(E2)['upstream_fetches'] == before, 'the first viewer of an announced chunk still waited for upstream')
+        check(get(E2, f'/t/{token()}/_announce', method='POST', body=body)[0] == 403, 'a viewer token must not announce')
+
+        # --- the status port
+        check(plain(E1 + 1, '/')[0] == 200 and b'<title>cariedge</title>' in plain(E1 + 1, '/')[1], 'status page')
+        for h in ({'X-Forwarded-For': '1.2.3.4'}, {'Via': '1.1 x'}):
+            check(plain(E1 + 1, '/status', h)[0] == 403 and plain(E1 + 1, '/announce', h, 'POST', body)[0] == 403, 'the status port answered through a proxy')
+
+        # --- a viewer is cut off
+        t2 = token(uid=55)
+        check(get(E1, f'/t/{t2}/test/live/master.m3u8')[0] == 200, 'before cutting off')
+        mw.revoked = [{'uid': 55, 'before': int(time.time()) + 1}]
+        time.sleep(3)
+        check(get(E1, f'/t/{t2}/test/live/master.m3u8')[0] == 403, 'a cancelled session still plays')
+        check(get(E1, f'/t/{token(uid=56)}/test/live/master.m3u8')[0] == 200, 'cutting off one viewer cut off another')
+
+        # --- a certificate arrives from the middleware
+        check(status(E1)['cert_sha'] == 'self-signed', 'starts self-signed')
+        ck, cc = os.path.join(WORK, 'mw-key.pem'), os.path.join(WORK, 'mw-cert.pem')
+        sh(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', ck, '-out', cc, '-days', '2', '-subj', '/CN=edge.test.example'])
+        chain = open(cc).read()
+        mw.cert = {'sha': hashlib.sha256(chain.encode()).hexdigest(), 'fullchain': chain, 'privkey': open(ck).read()}
+        time.sleep(3.5)
+        check(status(E1)['cert_sha'] == mw.cert['sha'], 'the certificate was not installed')
+        der = ssl.get_server_certificate(('127.0.0.1', E1))
+        check(der.strip() == chain.strip(), 'the edge is not presenting the new certificate')
+        check(oct(os.stat(os.path.join(WORK, 'e1-key.pem')).st_mode & 0o777) == '0o600', 'the key file is readable by others')
+        check(get(E1, f'/t/{token()}/test/live/master.m3u8')[0] == 200, 'serving after the certificate change')
+
+        # --- the real packager announces while it records: the edge has each chunk before anyone asks
+        get(E1, f'/t/{token()}/test/live/v0.m3u8')
+        pre = status(E1)['prefetched']
+        sender = subprocess.Popen(['ffmpeg', '-v', 'error', '-re', '-t', '14', '-i', make_source(), '-map', '0', '-c', 'copy', '-f', 'mpegts', f'udp://127.0.0.1:{UDP}?pkt_size=1316'])
+        sender.wait(timeout=60)
+        time.sleep(1.5)
+        newest = [[int(x) for x in l.split()] for l in open(os.path.join(WORK, 'rec', 'test', 'index.txt')) if l.strip()][-1]
+        ps = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{P_ADMIN}/status').read())
+        check(ps['announce_targets'] == 1 and ps['announced'] >= 2, f"the packager announced {ps['announced']} time(s)")
+        check(status(E1)['prefetched'] >= pre + 6 and os.path.exists(os.path.join(d1, 'test', chunk_path(newest))), 'chunks announced by the packager were not fetched ahead')
+        before = status(E1)['upstream_fetches']
+        check(get(E1, f'/t/{token()}/test/{chunk_path(newest)}')[0] == 200 and status(E1)['upstream_fetches'] == before, 'the newest chunk was not already in the cache')
+    finally:
+        e1.stop(); e2.stop()
+
+    # --- the cache keeps to its size, oldest out first; and comes back after a restart
+    held = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(d1) for f in fs)
+    e1, d1 = edge(binary, 1, E1, f'origin http://127.0.0.1:{P_PORT}\nsweep_seconds 1\ncache_gb {held / 2e9:.9f}\n')
+    try:
+        time.sleep(2.5)
+        left = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(d1) for f in fs)
+        check(0 < left <= held / 2, f'cache of {held} bytes limited to {held // 2} holds {left}')
+        check(abs(status(E1)['cache_bytes'] - left) < 1000, 'cache size reported wrongly')
+        check(get(E1, f'/t/{token()}/test/{chunk_path(rows[2])}')[0] == 200, 'a chunk that was dropped can be fetched again')
+    finally:
+        e1.stop()
+
+def main():
+    binaries = [b for b in BINARIES if os.path.exists(b)]
+    if not binaries or not os.path.exists(PACK):
+        print('build first: make && make debug (and make in ../caripack)'); return 2
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import mkpage
+    if open(os.path.join(ROOT, 'src', 'page.inc'), encoding='utf-8').read() != mkpage.make():
+        print('FAIL  src/page.inc is stale: run tools/mkpage.py'); return 1
+    mw = Middleware()
+    pack, rows = record()
+    try:
+        for b in binaries:
+            label = f'edge ({os.path.basename(b)})'
+            try:
+                t_all(b, pack, rows, mw); print(f'PASS  {label}')
+            except Exception as ex:
+                print(f'FAIL  {label}: {ex}'); failures.append(label)
+    finally:
+        pack.stop(); mw.stop()
+    print(f'\n{len(failures)} failed' if failures else '\nall passed')
+    if not failures: shutil.rmtree(WORK, ignore_errors=True)
+    else: print('work kept in', WORK)
+    return 1 if failures else 0
+
+if __name__ == '__main__':
+    sys.exit(main())

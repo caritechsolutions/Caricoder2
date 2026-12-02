@@ -191,8 +191,9 @@ static void status(const struct http_req *q, struct http_resp *r)
         avail = (unsigned long long)sv.f_bavail * sv.f_frsize;
     }
     buf_printf(&b, "{\"version\":\"%s\",\"now_ms\":%lld,\"uptime_seconds\":%lld,\"dir\":\"%s\","
-               "\"disk_total_bytes\":%llu,\"disk_free_bytes\":%llu,\"channels\":[",
-               caripack_version(), (long long)now, (long long)((now - g_pack.started_ms) / 1000), g_pack.dir, total, avail);
+               "\"disk_total_bytes\":%llu,\"disk_free_bytes\":%llu,\"announce_targets\":%d,\"announced\":%llu,\"announce_failed\":%llu,\"channels\":[",
+               caripack_version(), (long long)now, (long long)((now - g_pack.started_ms) / 1000), g_pack.dir, total, avail,
+               g_pack.n_announce, (unsigned long long)g_pack.announced, (unsigned long long)g_pack.announce_failed);
     for (int i = 0; i < g_pack.n_ch; i++) {
         struct channel *c = g_pack.ch[i];
         pthread_mutex_lock(&c->lock);

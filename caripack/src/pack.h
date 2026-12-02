@@ -162,10 +162,13 @@ struct channel {
     uint8_t key[16]; int keyday;
 };
 
+#define MAX_ANNOUNCE 8
 struct pack {
     char dir[400];
     int port;
     char bind[64];
+    char announce[MAX_ANNOUNCE][200]; int n_announce;   /* edges told of each new chunk (their status port) */
+    uint64_t announced, announce_failed;
     int admin_port;                 /* status page and numbers: never the port a proxy is pointed at */
     char admin_bind[64];
     int64_t started_ms;
@@ -182,6 +185,11 @@ int  chan_key(struct channel *c, int keyday, uint8_t key[16], bool create);
 int64_t now_ms(void);
 
 const char *caripack_version(void);
+
+/* announce.c */
+void announce_start(void);
+void announce_stop(void);
+void announce_chunk(char *body);
 
 /* web.c */
 int web_start(struct pack *p, char *err, size_t errlen);
