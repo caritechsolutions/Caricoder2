@@ -183,7 +183,7 @@ static const char PAGE[] =
 static void status(const struct http_req *q, struct http_resp *r)
 {
     struct buf b = { 0 };
-    int64_t now = now_ms(), now_ns = clock_now_ns();
+    int64_t now = now_ms();
     unsigned long long total = 0, avail = 0;
     struct statvfs sv;
     if (statvfs(g_pack.dir, &sv) == 0) {
@@ -204,7 +204,10 @@ static void status(const struct http_req *q, struct http_resp *r)
         uint64_t bytes = 0;
         for (int k = 0; k < c->n_tr; k++) bytes += c->tr[k].bytes;
         bool recording = last && now - last < 4000LL * c->chunk_s;
-        double idle = c->last_rx_ns ? (now_ns - c->last_rx_ns) / 1e9 : -1.0;
+        /* the clock is read afresh: a datagram may have arrived since this request began */
+        int64_t rx_ns = c->last_rx_ns;
+        double idle = rx_ns ? (clock_now_ns() - rx_ns) / 1e9 : -1.0;
+        if (rx_ns && idle < 0) idle = 0;
         buf_printf(&b, "%s{\"name\":\"%s\",\"input\":\"%s\",\"recording\":%s,\"encrypted\":%s,\"keep_hours\":%d,"
                    "\"chunks\":%d,\"held_seconds\":%lld,\"first_ms\":%lld,\"last_ms\":%lld,\"behind_seconds\":%.1f,"
                    "\"tracks\":%d,\"breaks\":%llu,"
@@ -216,7 +219,7 @@ static void status(const struct http_req *q, struct http_resp *r)
                    (long long)first, (long long)last,
                    last ? (now - last) / 1000.0 : -1.0, c->n_tr, (unsigned long long)c->gaps,
                    (unsigned long long)c->cc_errors, (unsigned long long)c->sock_dropped, (unsigned long long)c->queue_dropped,
-                   c->rx_peak / 1024, c->rcvbuf / 1024, idle, (idle >= 0 && idle < 5) ? c->rx_bps / 1000.0 : 0.0,
+                   c->rx_peak / 1024, c->rcvbuf / 1024, idle, (rx_ns && idle < 5) ? c->rx_bps / 1000.0 : 0.0,
                    (unsigned long long)bytes, (unsigned long long)c->disk_bytes);
         const struct layout *l = c->n_rows ? find_layout(c, c->rows[c->n_rows - 1].layout) : NULL;
         int audio_bps = 0;

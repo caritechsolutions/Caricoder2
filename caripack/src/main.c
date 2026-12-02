@@ -23,7 +23,7 @@
 
 #include "log.h"
 
-#define CARIPACK_VERSION "0.2.0"
+#define CARIPACK_VERSION "0.2.1"
 
 const char *caripack_version(void) { return CARIPACK_VERSION; }
 

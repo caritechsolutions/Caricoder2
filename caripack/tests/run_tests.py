@@ -282,12 +282,15 @@ def t_status_page(binary):
         def midway():
             time.sleep(14)
             box['st'] = json.loads(http(ADMIN, '/status')[1])
+            # asked many times over, an input that is arriving never reads as absent
+            box['low'] = min(json.loads(http(ADMIN, '/status')[1])['channels'][0]['input_kbps'] for _ in range(300))
         import threading
         th = threading.Thread(target=midway); th.start()
         send(src)
         th.join()
         time.sleep(1.5)
         mid = box['st']['channels'][0]
+        check(box['low'] > 0, 'the input read as absent while it was arriving')
         check(mid['recording'] and 500 < mid['input_kbps'] < 3000, f"while sending: {mid['recording']} {mid['input_kbps']} kb/s")
         code, page = http(ADMIN, '/')
         check(code == 200 and b'<title>caripack</title>' in page and b"fetch('status'" in page, f'page: {code}')
