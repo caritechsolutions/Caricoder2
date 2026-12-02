@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>caripack</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--line:#334155;--text:#e2e8f0;--dim:#94a3b8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--pri:#6366f1}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.75rem;padding:1.1rem 1.25rem .4rem}
+h1{font-size:1.25rem;margin:0}.dim{color:var(--dim)}.small{font-size:.8125rem}
+main{padding:.5rem 1.25rem 2rem;max-width:1500px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.75rem;margin:.6rem 0 1.1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem .95rem}
+.card b{display:block;font-size:1.45rem;font-weight:650;font-variant-numeric:tabular-nums}
+.bar{height:6px;border-radius:3px;background:#0b1220;overflow:hidden;margin-top:.45rem}.bar i{display:block;height:100%;background:var(--pri)}
+.bar.warn i{background:var(--warn)}.bar.bad i{background:var(--bad)}
+.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;min-width:1050px}
+th,td{text-align:left;padding:.6rem .75rem;border-bottom:1px solid var(--line);vertical-align:top;white-space:nowrap}
+th{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:var(--dim);font-weight:600}
+tr:last-child td{border-bottom:0}td.num{font-variant-numeric:tabular-nums}td.note{white-space:normal;min-width:220px}
+.pill{display:inline-block;padding:.1rem .55rem;border-radius:999px;font-size:.75rem;font-weight:650}
+.pill.ok{background:rgba(34,197,94,.16);color:#86efac}.pill.bad{background:rgba(239,68,68,.18);color:#fca5a5}
+.warnt{color:#fcd34d}.badt{color:#fca5a5}
+#err{display:none;margin:.5rem 0;padding:.6rem .8rem;border-radius:8px;background:rgba(239,68,68,.16);color:#fca5a5}
+</style></head><body>
+<header><h1>caripack</h1><span class="dim small" id="ver"></span><span class="dim small" id="upd"></span></header>
+<main>
+<div id="err"></div>
+<div class="cards" id="cards"></div>
+<div class="wrap"><table><thead><tr>
+<th>Channel</th><th>State</th><th>Input</th><th>Archive held</th><th>On disk</th><th>Per hour</th><th>At full keep</th><th>Oldest</th><th>Breaks</th><th>Lost packets</th><th>Renditions</th><th>Note</th>
+</tr></thead><tbody id="rows"></tbody></table></div>
+<p class="dim small">Breaks and lost packets count from when the service last started. Refreshes every 5 seconds. This page is served on its own port and refuses requests that come through a proxy.</p>
+</main>
+<script>
+function el(tag, text, cls){var e=document.createElement(tag);if(text!==undefined&&text!==null)e.textContent=text;if(cls)e.className=cls;return e}
+function gb(b){return b>=1e12?(b/1e12).toFixed(2)+' TB':b>=1e9?(b/1e9).toFixed(1)+' GB':(b/1e6).toFixed(0)+' MB'}
+function dur(s){s=Math.max(0,Math.floor(s));var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?d+'d '+h+'h '+m+'m':h?h+'h '+m+'m':m+'m '+(s%60)+'s'}
+function rate(k){return k>=1000?(k/1000).toFixed(2)+' Mb/s':Math.round(k)+' kb/s'}
+function card(title,value,sub,frac){var c=el('div',null,'card');c.appendChild(el('span',title,'dim small'));c.appendChild(el('b',value));if(sub)c.appendChild(el('span',sub,'dim small'));
+ if(frac!==undefined){var b=el('div',null,'bar'+(frac>.97?' bad':frac>.9?' warn':''));var i=el('i');i.style.width=Math.min(100,frac*100).toFixed(1)+'%';b.appendChild(i);c.appendChild(b)}return c}
+function draw(s){
+ var ch=s.channels||[],rec=0,held=0,used=0,full=0;
+ var rows=document.getElementById('rows');rows.textContent='';
+ ch.forEach(function(c){
+  if(c.recording)rec++;held+=c.held_seconds;used+=c.disk_bytes;
+  var perHour=c.held_seconds>60?c.disk_bytes/(c.held_seconds/3600):0,atFull=perHour*c.keep_hours;full+=atFull;
+  var tr=el('tr');
+  var n=el('td');n.appendChild(el('div',c.name));n.appendChild(el('div',c.input,'dim small'));tr.appendChild(n);
+  var st=el('td');st.appendChild(el('span',c.recording?'Recording':'Not recording','pill '+(c.recording?'ok':'bad')));
+  if(!c.encrypted)st.appendChild(el('div','not encrypted','warnt small'));tr.appendChild(st);
+  tr.appendChild(el('td',c.input_kbps>0?rate(c.input_kbps):'no input','num'+(c.input_kbps>0?'':' badt')));
+  var h=el('td',null,'num');h.appendChild(el('div',dur(c.held_seconds)+' of '+c.keep_hours+'h'));
+  var b=el('div',null,'bar');var i=el('i');i.style.width=Math.min(100,c.held_seconds/(c.keep_hours*36)).toFixed(1)+'%';b.appendChild(i);h.appendChild(b);tr.appendChild(h);
+  tr.appendChild(el('td',gb(c.disk_bytes),'num'));
+  tr.appendChild(el('td',perHour?gb(perHour):'-','num'));
+  tr.appendChild(el('td',atFull?gb(atFull):'-','num'));
+  tr.appendChild(el('td',c.first_ms?new Date(c.first_ms).toLocaleString():'-','num'));
+  tr.appendChild(el('td',String(c.breaks),'num'+(c.breaks?' warnt':'')));
+  var lost=c.lost_packets+c.socket_dropped+c.queue_dropped;
+  tr.appendChild(el('td',String(lost),'num'+(lost?' warnt':'')));
+  var r=el('td',null,'small');(c.renditions||[]).forEach(function(x){r.appendChild(el('div',x.kind==='audio'?'audio '+x.codecs+' '+rate(x.kbps):x.width+'x'+x.height+' '+rate(x.kbps)))});
+  if(!(c.renditions||[]).length)r.textContent='-';tr.appendChild(r);
+  tr.appendChild(el('td',c.note||'','note small dim'));
+  rows.appendChild(tr);
+ });
+ if(!ch.length){var tr=el('tr');var td=el('td','No channels are set up yet.','dim');td.colSpan=12;tr.appendChild(td);rows.appendChild(tr)}
+ var cards=document.getElementById('cards');cards.textContent='';
+ cards.appendChild(card('Channels recording',rec+' of '+ch.length));
+ cards.appendChild(card('Video in the archive',dur(held),'all channels together'));
+ cards.appendChild(card('Archive size',gb(used),full?'about '+gb(full)+' once every channel holds its full keep':''));
+ var tot=s.disk_total_bytes||0,free=s.disk_free_bytes||0;
+ cards.appendChild(card('Disk free',gb(free),'of '+gb(tot),tot?(tot-free)/tot:0));
+ var room=free+used-full;
+ cards.appendChild(card('Room after full keep',full?(room>=0?gb(room):'short by '+gb(-room)):'-',full?(room>=0?'left for more channels':'the oldest hours will be given up early'):'needs a few minutes of recording'));
+ cards.appendChild(card('Running for',dur(s.uptime_seconds)));
+ document.getElementById('ver').textContent='version '+s.version;
+ document.getElementById('upd').textContent='updated '+new Date().toLocaleTimeString();
+}
+function tick(){fetch('status',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(s){document.getElementById('err').style.display='none';draw(s)})
+ .catch(function(e){var x=document.getElementById('err');x.textContent='Cannot read the status: '+e.message;x.style.display='block'})}
+tick();setInterval(tick,5000);
+</script></body></html>

@@ -250,6 +250,9 @@ static void *conn_thread(void *arg)
 
             if (!strncasecmp(h, "Content-Length:", 15))
                 clen = (size_t)strtoul(h + 15, NULL, 10);
+            else if (!strncasecmp(h, "X-Forwarded-", 12) || !strncasecmp(h, "Forwarded:", 10) ||
+                     !strncasecmp(h, "X-Real-IP:", 10) || !strncasecmp(h, "Via:", 4))
+                req.forwarded = true;
             else if (!strncasecmp(h, "Authorization:", 14)) {
                 const char *v = h + 14;
                 const char *e = strstr(v, "\r\n");

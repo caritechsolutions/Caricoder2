@@ -21,6 +21,7 @@ struct http_req {
     char path[1024];                        /* without the query */
     char query[1024];
     char auth[256];                         /* the Authorization header, if any */
+    bool forwarded;                         /* came through a proxy (X-Forwarded-For, Forwarded, Via ...) */
     char *body;
     size_t body_len;
     int fd;                                 /* the connection, for a handler that streams */

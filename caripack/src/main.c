@@ -6,7 +6,8 @@
  *
  * The configuration, one setting per line:
  *   dir /var/lib/caripack          where the recordings are kept
- *   port 8560                      HTTP
+ *   port 8560                      streams (the only port to put behind a proxy)
+ *   admin_port 8561                status page and numbers (port + 1 unless set); admin_bind too
  *   bind 0.0.0.0
  *   channel NAME udp://239.1.1.1:5000 [hours=24] [chunk=4] [encrypt=yes]
  */
@@ -22,7 +23,9 @@
 
 #include "log.h"
 
-#define CARIPACK_VERSION "0.1.3"
+#define CARIPACK_VERSION "0.2.0"
+
+const char *caripack_version(void) { return CARIPACK_VERSION; }
 
 struct pack g_pack;
 
@@ -46,13 +49,15 @@ static int load_config(const char *path, char *err, size_t errlen)
         if (!strcmp(w[0], "dir") && n == 2) snprintf(g_pack.dir, sizeof g_pack.dir, "%s", w[1]);
         else if (!strcmp(w[0], "port") && n == 2) g_pack.port = atoi(w[1]);
         else if (!strcmp(w[0], "bind") && n == 2) snprintf(g_pack.bind, sizeof g_pack.bind, "%s", w[1]);
+        else if (!strcmp(w[0], "admin_port") && n == 2) g_pack.admin_port = atoi(w[1]);
+        else if (!strcmp(w[0], "admin_bind") && n == 2) snprintf(g_pack.admin_bind, sizeof g_pack.admin_bind, "%s", w[1]);
         else if (!strcmp(w[0], "channel") && n >= 3) {
             if (g_pack.n_ch >= MAX_CHANNELS) { snprintf(err, errlen, "too many channels"); fclose(f); return -1; }
             for (const char *p = w[1]; *p; p++)
                 if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) {
                     snprintf(err, errlen, "line %d: a channel name is letters, digits, - and _ only", ln); fclose(f); return -1;
                 }
-            if (!strcmp(w[1], "status")) { snprintf(err, errlen, "line %d: a channel cannot be called status", ln); fclose(f); return -1; }
+            if (!strcmp(w[1], "status") || !strcmp(w[1], "health")) { snprintf(err, errlen, "line %d: a channel cannot be called %s", ln, w[1]); fclose(f); return -1; }
             struct channel *c = calloc(1, sizeof *c);
             snprintf(c->name, sizeof c->name, "%s", w[1]);
             snprintf(c->input, sizeof c->input, "%s", w[2]);
@@ -68,6 +73,8 @@ static int load_config(const char *path, char *err, size_t errlen)
         } else { snprintf(err, errlen, "line %d: not understood", ln); fclose(f); return -1; }
     }
     fclose(f);
+    if (!g_pack.admin_port) g_pack.admin_port = g_pack.port + 1;
+    if (g_pack.admin_port == g_pack.port) { snprintf(err, errlen, "admin_port must differ from port"); return -1; }
     return 0;
 }
 
@@ -97,9 +104,11 @@ int main(int argc, char **argv)
         snprintf(c->dir, sizeof c->dir, "%s/%s", g_pack.dir, c->name);
         if (chan_open(c, err, sizeof err) != 0) { fprintf(stderr, "caripack: %s\n", err); return 1; }
         chan_retention(c, now_ms());
+        chan_measure(c);
     }
+    g_pack.started_ms = now_ms();
     if (web_start(&g_pack, err, sizeof err) != 0) { fprintf(stderr, "caripack: http: %s\n", err); return 1; }
-    log_info("caripack %s: %d channel(s), recordings in %s, http on port %d", CARIPACK_VERSION, g_pack.n_ch, g_pack.dir, g_pack.port);
+    log_info("caripack %s: %d channel(s), recordings in %s, streams on port %d, status page on port %d", CARIPACK_VERSION, g_pack.n_ch, g_pack.dir, g_pack.port, g_pack.admin_port);
     for (int i = 0; i < g_pack.n_ch; i++) pthread_create(&g_pack.ch[i]->th, NULL, chan_thread, g_pack.ch[i]);
     while (!g_pack.stop) usleep(200000);
     for (int i = 0; i < g_pack.n_ch; i++) pthread_join(g_pack.ch[i]->th, NULL);

@@ -5,13 +5,14 @@ Each test sends a generated multi-rendition transport stream to a caripack
 started for the purpose, then reads the playlists back and decodes them.
 Run from the caripack directory:  python3 tests/run_tests.py [name ...]
 """
-import json, os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import json, os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BINARIES = [os.path.join(ROOT, 'caripack-asan'), os.path.join(ROOT, 'caripack')]
 WORK = tempfile.mkdtemp(prefix='caripack-test-')
 PORT = 18570
+ADMIN = PORT + 1      # the status port (stream port + 1 unless set)
 UDP = 15010
 failures = []
 
@@ -48,7 +49,7 @@ class Pack:
         self.p = subprocess.Popen([binary, 'serve', '--config', conf], stdout=self.log, stderr=self.log, env=env)
         for _ in range(50):
             try:
-                urllib.request.urlopen(f'http://127.0.0.1:{PORT}/status', timeout=1).read(); break
+                urllib.request.urlopen(f'http://127.0.0.1:{ADMIN}/status', timeout=1).read(); break
             except Exception:
                 time.sleep(0.1)
     def stop(self):
@@ -146,7 +147,7 @@ def t_record_and_play(binary):
         check(b'moof' not in raw[:4096] and len(raw) % 16 == 0, 'chunk on disk is not encrypted')
         key = get(f'k/{rows[1][4]}.key')
         check(len(key) == 16, 'key is not 16 bytes')
-        st = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{PORT}/status').read())['channels'][0]
+        st = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{ADMIN}/status').read())['channels'][0]
         check(st['chunks'] == len(rows) and st['tracks'] == 3 and st['lost_packets'] == 0, st)
         # sound and picture start together
         r = sh(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'csv=p=0', url(f'{s}-{e}/master.m3u8')])
@@ -253,14 +254,76 @@ def t_burst_is_not_lost(binary):
     try:
         send_fast(src, 6)
         time.sleep(2)
-        st = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{PORT}/status').read())['channels'][0]
+        st = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{ADMIN}/status').read())['channels'][0]
         check(st['lost_packets'] == 0 and st['queue_dropped'] == 0, f'packets lost in a burst: {st}')
         rows = pk.rows()
         check(len(rows) >= 5 and sum(r[6] for r in rows[1:]) == 0, f'a burst broke the recording: {rows}')
     finally:
         pk.stop()
 
-TESTS = [t_record_and_play, t_burst_is_not_lost, t_restart_continues, t_packet_loss_cuts_cleanly, t_hevc, t_clear_and_retention]
+def http(port, path, headers=None):
+    """(status, body) of a GET, whatever the status."""
+    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+def t_status_page(binary):
+    """The page and its numbers: on their own port only, never through a proxy, and right."""
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import mkpage
+    check(open(os.path.join(ROOT, 'src', 'page.inc'), encoding='utf-8').read() == mkpage.make(), 'src/page.inc is stale: run tools/mkpage.py')
+    src = make_source('h264')
+    pk = Pack(binary)
+    try:
+        box = {}
+        def midway():
+            time.sleep(14)
+            box['st'] = json.loads(http(ADMIN, '/status')[1])
+        import threading
+        th = threading.Thread(target=midway); th.start()
+        send(src)
+        th.join()
+        time.sleep(1.5)
+        mid = box['st']['channels'][0]
+        check(mid['recording'] and 500 < mid['input_kbps'] < 3000, f"while sending: {mid['recording']} {mid['input_kbps']} kb/s")
+        code, page = http(ADMIN, '/')
+        check(code == 200 and b'<title>caripack</title>' in page and b"fetch('status'" in page, f'page: {code}')
+        code, body = http(ADMIN, '/status')
+        st = json.loads(body)
+        ch = st['channels'][0]
+        rows = pk.rows()
+        # what is on disk, measured the slow way
+        real = 0
+        for track in ('v0', 'v1', 'a0'):
+            for d, _, files in os.walk(os.path.join(pk.dir, 'test', track)):
+                real += sum(os.path.getsize(os.path.join(d, f)) for f in files)
+        check(real == ch['disk_bytes'], f"disk_bytes {ch['disk_bytes']} but the disk holds {real}")
+        check(ch['held_seconds'] == sum(r[2] for r in rows) // 1000 and ch['first_ms'] == rows[0][1], f"held {ch['held_seconds']} s")
+        rd = {r['name']: r for r in ch['renditions']}
+        check(len(rd) == 3 and rd['v0']['width'] == 640 and rd['v1']['height'] == 180 and rd['a0']['kind'] == 'audio' and 700 < rd['v0']['kbps'] < 1100 and 40 < rd['a0']['kbps'] < 90, ch['renditions'])
+        check(st['version'] and st['disk_total_bytes'] > st['disk_free_bytes'] > 0 and st['uptime_seconds'] >= 20, 'server numbers')
+        # the stream port gives none of it away
+        check(http(PORT, '/status')[0] == 404 and http(PORT, '/')[0] == 404, 'the stream port must not serve the status')
+        check(http(PORT, '/health') == (200, b'ok\n'), 'health')
+        check(http(PORT, '/test/live/master.m3u8')[0] == 200 and http(ADMIN, '/test/live/master.m3u8')[0] == 404, 'streams belong to the stream port only')
+        # a request that came through a proxy is refused, page and numbers alike
+        for h in ({'X-Forwarded-For': '1.2.3.4'}, {'X-Real-IP': '1.2.3.4'}, {'Forwarded': 'for=1.2.3.4'}, {'Via': '1.1 npm'}, {'x-forwarded-proto': 'https'}):
+            check(http(ADMIN, '/', h)[0] == 403 and http(ADMIN, '/status', h)[0] == 403, f'not refused through a proxy: {h}')
+        check(http(PORT, '/test/live/master.m3u8', {'X-Forwarded-For': '1.2.3.4'})[0] == 200, 'streams must still work through a proxy')
+    finally:
+        pk.stop()
+    # after a restart the disk count is taken again from the disk
+    pk = Pack(binary, keep=True)
+    try:
+        again = json.loads(http(ADMIN, '/status')[1])['channels'][0]
+        check(again['disk_bytes'] == real, f"after restart disk_bytes {again['disk_bytes']}, on disk {real}")
+    finally:
+        pk.stop()
+
+TESTS = [t_status_page, t_record_and_play, t_burst_is_not_lost, t_restart_continues, t_packet_loss_cuts_cleanly, t_hevc, t_clear_and_retention]
 
 def main():
     want = sys.argv[1:]

@@ -155,6 +155,9 @@ struct channel {
     uint64_t queue_dropped;         /* datagrams this queue had no room for */
     int rcvbuf;                     /* the socket buffer the kernel granted, bytes */
     int64_t last_rx_ns;
+    uint64_t rx_bytes;              /* received, in all (written by the receive thread) */
+    uint64_t rate_bytes; int64_t rate_ns; double rx_bps;   /* the input's bit rate, sampled */
+    uint64_t disk_bytes;            /* what the channel holds on disk */
     char note[160];
     uint8_t key[16]; int keyday;
 };
@@ -163,6 +166,9 @@ struct pack {
     char dir[400];
     int port;
     char bind[64];
+    int admin_port;                 /* status page and numbers: never the port a proxy is pointed at */
+    char admin_bind[64];
+    int64_t started_ms;
     struct channel *ch[MAX_CHANNELS]; int n_ch;
     volatile bool stop;
 };
@@ -171,8 +177,11 @@ struct pack {
 int  chan_open(struct channel *c, char *err, size_t errlen);     /* loads the index */
 void *chan_thread(void *arg);
 void chan_retention(struct channel *c, int64_t now_ms);
+void chan_measure(struct channel *c);                            /* counts what is on disk (at start) */
 int  chan_key(struct channel *c, int keyday, uint8_t key[16], bool create);
 int64_t now_ms(void);
+
+const char *caripack_version(void);
 
 /* web.c */
 int web_start(struct pack *p, char *err, size_t errlen);

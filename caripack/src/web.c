@@ -9,6 +9,10 @@
  *   /NAME/c/v0/init_1.mp4            a track's initialisation
  *   /NAME/c/v0/HOUR/SEQ.m4s          a chunk (the same address whatever playlist named it)
  *   /NAME/k/DAY.key                  the key of a day
+ *   /health                          "ok"
+ *
+ * On the status port (admin_port, the stream port + 1 unless set), local network only:
+ *   /                                the status page
  *   /status                          every channel, as JSON
  */
 #include "pack.h"
@@ -18,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 
 #include "clock.h"
@@ -171,28 +176,60 @@ static bool safe_rel(const char *s)
     return true;
 }
 
+static const char PAGE[] =
+#include "page.inc"
+;
+
 static void status(const struct http_req *q, struct http_resp *r)
 {
     struct buf b = { 0 };
     int64_t now = now_ms(), now_ns = clock_now_ns();
-    buf_str(&b, "{\"channels\":[");
+    unsigned long long total = 0, avail = 0;
+    struct statvfs sv;
+    if (statvfs(g_pack.dir, &sv) == 0) {
+        total = (unsigned long long)sv.f_blocks * sv.f_frsize;
+        avail = (unsigned long long)sv.f_bavail * sv.f_frsize;
+    }
+    buf_printf(&b, "{\"version\":\"%s\",\"now_ms\":%lld,\"uptime_seconds\":%lld,\"dir\":\"%s\","
+               "\"disk_total_bytes\":%llu,\"disk_free_bytes\":%llu,\"channels\":[",
+               caripack_version(), (long long)now, (long long)((now - g_pack.started_ms) / 1000), g_pack.dir, total, avail);
     for (int i = 0; i < g_pack.n_ch; i++) {
         struct channel *c = g_pack.ch[i];
         pthread_mutex_lock(&c->lock);
         int64_t first = c->n_rows ? c->rows[0].start_ms : 0;
         int64_t last = c->n_rows ? c->rows[c->n_rows - 1].start_ms + c->rows[c->n_rows - 1].dur_ms : 0;
+        /* what is held: the chunks themselves, not the span (a break in the recording holds nothing) */
+        int64_t held_ms = 0;
+        for (int k = 0; k < c->n_rows; k++) held_ms += c->rows[k].dur_ms;
         uint64_t bytes = 0;
         for (int k = 0; k < c->n_tr; k++) bytes += c->tr[k].bytes;
+        bool recording = last && now - last < 4000LL * c->chunk_s;
+        double idle = c->last_rx_ns ? (now_ns - c->last_rx_ns) / 1e9 : -1.0;
         buf_printf(&b, "%s{\"name\":\"%s\",\"input\":\"%s\",\"recording\":%s,\"encrypted\":%s,\"keep_hours\":%d,"
-                   "\"chunks\":%d,\"held_seconds\":%lld,\"behind_seconds\":%.1f,\"tracks\":%d,\"breaks\":%llu,"
+                   "\"chunks\":%d,\"held_seconds\":%lld,\"first_ms\":%lld,\"last_ms\":%lld,\"behind_seconds\":%.1f,"
+                   "\"tracks\":%d,\"breaks\":%llu,"
                    "\"lost_packets\":%llu,\"socket_dropped\":%llu,\"queue_dropped\":%llu,\"queue_peak_kb\":%zu,"
-                   "\"socket_buffer_kb\":%d,\"input_idle_seconds\":%.1f,\"bytes_written\":%llu,\"note\":\"%s\"}",
-                   i ? "," : "", c->name, c->input, (last && now - last < 4000LL * c->chunk_s) ? "true" : "false",
-                   c->encrypt ? "true" : "false", c->hours, c->n_rows, (long long)((last - first) / 1000),
+                   "\"socket_buffer_kb\":%d,\"input_idle_seconds\":%.1f,\"input_kbps\":%.0f,\"bytes_written\":%llu,"
+                   "\"disk_bytes\":%llu,\"renditions\":[",
+                   i ? "," : "", c->name, c->input, recording ? "true" : "false",
+                   c->encrypt ? "true" : "false", c->hours, c->n_rows, (long long)(held_ms / 1000),
+                   (long long)first, (long long)last,
                    last ? (now - last) / 1000.0 : -1.0, c->n_tr, (unsigned long long)c->gaps,
                    (unsigned long long)c->cc_errors, (unsigned long long)c->sock_dropped, (unsigned long long)c->queue_dropped,
-                   c->rx_peak / 1024, c->rcvbuf / 1024, c->last_rx_ns ? (now_ns - c->last_rx_ns) / 1e9 : -1.0,
-                   (unsigned long long)bytes, c->note);
+                   c->rx_peak / 1024, c->rcvbuf / 1024, idle, (idle >= 0 && idle < 5) ? c->rx_bps / 1000.0 : 0.0,
+                   (unsigned long long)bytes, (unsigned long long)c->disk_bytes);
+        const struct layout *l = c->n_rows ? find_layout(c, c->rows[c->n_rows - 1].layout) : NULL;
+        int audio_bps = 0;
+        for (int k = 0; l && k < l->n; k++) if (l->t[k].kind == TK_AAC) audio_bps = l->t[k].avg_bandwidth;
+        for (int k = 0; l && k < l->n; k++) {
+            const struct ltrack *t = &l->t[k];
+            /* a layout's video figures include the audio (what a playlist must say): here, the track alone */
+            int bps = t->kind == TK_AAC ? t->avg_bandwidth : t->avg_bandwidth - audio_bps;
+            if (bps < 0) bps = 0;
+            buf_printf(&b, "%s{\"name\":\"%s\",\"kind\":\"%s\",\"width\":%d,\"height\":%d,\"kbps\":%d,\"codecs\":\"%s\"}",
+                       k ? "," : "", t->name, t->kind == TK_AAC ? "audio" : "video", t->width, t->height, bps / 1000, t->codecs);
+        }
+        buf_printf(&b, "],\"note\":\"%s\"}", c->note);
         pthread_mutex_unlock(&c->lock);
     }
     buf_str(&b, "]}\n");
@@ -200,11 +237,27 @@ static void status(const struct http_req *q, struct http_resp *r)
     buf_free(&b);
 }
 
+/* The status port: the page and its numbers, for the local network only. A request that
+ * arrived through a proxy is refused, so pointing a proxy at this port shows nothing. */
+static void handle_admin(void *opaque, const struct http_req *q, struct http_resp *r)
+{
+    (void)opaque;
+    if (strcmp(q->method, "GET") && strcmp(q->method, "HEAD")) { fail(q, r, 405, "GET only\n"); return; }
+    if (q->forwarded) { fail(q, r, 403, "the status page is not available through a proxy\n"); return; }
+    if (!strcmp(q->path, "/status")) { status(q, r); return; }
+    if (!strcmp(q->path, "/") || !strcmp(q->path, "/index.html")) {
+        reply(q, r, 200, "text/html; charset=utf-8", "no-store", PAGE, sizeof PAGE - 1);
+        return;
+    }
+    fail(q, r, 404, "not found\n");
+}
+
 static void handle(void *opaque, const struct http_req *q, struct http_resp *r)
 {
     (void)opaque;
     if (strcmp(q->method, "GET") && strcmp(q->method, "HEAD")) { fail(q, r, 405, "GET only\n"); return; }
-    if (!strcmp(q->path, "/status")) { status(q, r); return; }
+    /* the numbers live on the status port; here only "is it up" */
+    if (!strcmp(q->path, "/health")) { fail(q, r, 200, "ok\n"); return; }
 
     char path[1024];
     snprintf(path, sizeof path, "%s", q->path);
@@ -259,5 +312,7 @@ static void handle(void *opaque, const struct http_req *q, struct http_resp *r)
 
 int web_start(struct pack *p, char *err, size_t errlen)
 {
-    return http_start(p->bind[0] ? p->bind : "0.0.0.0", p->port, handle, p, err, errlen) ? 0 : -1;
+    if (!http_start(p->bind[0] ? p->bind : "0.0.0.0", p->port, handle, p, err, errlen)) return -1;
+    const char *ab = p->admin_bind[0] ? p->admin_bind : (p->bind[0] ? p->bind : "0.0.0.0");
+    return http_start(ab, p->admin_port, handle_admin, p, err, errlen) ? 0 : -1;
 }

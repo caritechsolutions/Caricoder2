@@ -172,20 +172,65 @@ int chan_open(struct channel *c, char *err, size_t errlen)
 }
 
 /* ---- retention -------------------------------------------------------- */
-static void rm_tree(const char *path)
+/* Removes a directory of files; returns the bytes it held. */
+static uint64_t rm_tree(const char *path)
 {
+    uint64_t freed = 0;
     DIR *d = opendir(path);
     if (d) {
         struct dirent *e;
         while ((e = readdir(d))) {
             if (e->d_name[0] == '.') continue;
-            char p[900];
+            char p[1300];
             snprintf(p, sizeof p, "%s/%s", path, e->d_name);
+            struct stat st;
+            if (stat(p, &st) == 0) freed += (uint64_t)st.st_size;
             unlink(p);
         }
         closedir(d);
     }
     rmdir(path);
+    return freed;
+}
+
+/* What the channel holds on disk: counted once at start, then kept as chunks come and go. */
+void chan_measure(struct channel *c)
+{
+    uint64_t total = 0;
+    DIR *d = opendir(c->dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] != 'v' && e->d_name[0] != 'a') continue;
+        char td[700];
+        snprintf(td, sizeof td, "%s/%s", c->dir, e->d_name);
+        DIR *t = opendir(td);
+        if (!t) continue;
+        struct dirent *h;
+        while ((h = readdir(t))) {
+            if (h->d_name[0] == '.') continue;
+            char hp[1000];
+            snprintf(hp, sizeof hp, "%s/%s", td, h->d_name);
+            struct stat st;
+            if (stat(hp, &st) != 0) continue;
+            if (!S_ISDIR(st.st_mode)) { total += (uint64_t)st.st_size; continue; }
+            DIR *hd = opendir(hp);
+            if (!hd) continue;
+            struct dirent *f;
+            while ((f = readdir(hd))) {
+                if (f->d_name[0] == '.') continue;
+                char fp[1300];
+                snprintf(fp, sizeof fp, "%s/%s", hp, f->d_name);
+                if (stat(fp, &st) == 0) total += (uint64_t)st.st_size;
+            }
+            closedir(hd);
+        }
+        closedir(t);
+    }
+    closedir(d);
+    pthread_mutex_lock(&c->lock);
+    c->disk_bytes = total;
+    pthread_mutex_unlock(&c->lock);
 }
 
 void chan_retention(struct channel *c, int64_t now)
@@ -231,7 +276,10 @@ void chan_retention(struct channel *c, int64_t now)
             if (end == h->d_name || *end || hour <= 0 || hour >= keep_hour) continue;
             char hp[1000];
             snprintf(hp, sizeof hp, "%s/%s", td, h->d_name);
-            rm_tree(hp);
+            uint64_t freed = rm_tree(hp);
+            pthread_mutex_lock(&c->lock);
+            c->disk_bytes = c->disk_bytes > freed ? c->disk_bytes - freed : 0;
+            pthread_mutex_unlock(&c->lock);
         }
         closedir(t);
     }
@@ -389,6 +437,7 @@ static void pick_layout(struct channel *c, const uint32_t *bytes, const int *nsa
             if (write_file(path, init[i].d, init[i].len) != 0) log_err("%s: cannot write %s: %s", c->name, path, strerror(errno));
         }
         pthread_mutex_lock(&c->lock);
+        for (int i = 0; i < l.n; i++) c->disk_bytes += init[i].len;
         c->layouts = realloc(c->layouts, sizeof *c->layouts * (size_t)(c->n_layouts + 1));
         c->layouts[c->n_layouts++] = l;
         save_layouts(c);
@@ -423,6 +472,7 @@ static void publish(struct channel *c)
         }
         uint32_t seq = c->next_seq;
         bool ok = true;
+        uint64_t wrote = 0;
         for (int i = 0; i < c->n_tr; i++) {
             struct track *t = &c->tr[i];
             /* the chunk's own sequence number goes into its header */
@@ -436,6 +486,7 @@ static void publish(struct channel *c)
                 ok = false;
             }
             t->bytes += t->done[0].len;
+            wrote += t->done[0].len;      /* as stored: encrypted chunks are padded */
             buf_free(&t->done[0]);
             memmove(&t->done[0], &t->done[1], sizeof t->done[0] * 7);
             memmove(&t->done_dur[0], &t->done_dur[1], sizeof t->done_dur[0] * 7);
@@ -462,6 +513,7 @@ static void publish(struct channel *c)
         c->rows[c->n_rows++] = r;
         c->next_seq = seq + 1;
         c->chunks++;
+        c->disk_bytes += wrote;
         if (r.disc && c->n_rows > 1) c->gaps++;
         /* a layout's bit rates follow what the encoder really sends */
         struct layout *l = c->n_layouts ? &c->layouts[c->n_layouts - 1] : NULL;
@@ -907,6 +959,7 @@ static void *rx_thread(void *arg)
                         c->sock_dropped = v;
                     }
                 rxq_put(c, dg, (size_t)n);
+                __atomic_fetch_add(&c->rx_bytes, (uint64_t)n, __ATOMIC_RELAXED);
                 last_rx = now_ns;
                 c->last_rx_ns = now_ns;
             }
@@ -947,6 +1000,15 @@ void *chan_thread(void *arg)
         }
         int64_t ms = now_ms();
         if (ms - last_min > 60000) { last_min = ms; chan_retention(c, ms); }
+        /* the input's bit rate, over the last few seconds */
+        int64_t ns = clock_now_ns();
+        if (ns - c->rate_ns > 3000000000LL) {
+            uint64_t got = __atomic_load_n(&c->rx_bytes, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&c->lock);
+            c->rx_bps = c->rate_ns ? (double)(got - c->rate_bytes) * 8e9 / (double)(ns - c->rate_ns) : 0;
+            c->rate_bytes = got; c->rate_ns = ns;
+            pthread_mutex_unlock(&c->lock);
+        }
     }
     pthread_join(c->rx_th, NULL);
     free(dg);

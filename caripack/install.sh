@@ -92,6 +92,9 @@ if [ ! -f "$ETC/caripack.conf" ]; then
 dir $DATA
 port 8560
 bind 0.0.0.0
+# The status page and its numbers have a port of their own (port + 1 unless set here).
+# Keep it inside your network: never point a proxy or a port forward at it.
+admin_port 8561
 
 # One line per channel:
 #   channel NAME INPUT [hours=24] [chunk=4] [encrypt=yes]
@@ -126,18 +129,21 @@ systemctl enable caripack >/dev/null 2>&1 || true
 say "Starting"
 systemctl restart caripack
 PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]\+//p' "$ETC/caripack.conf" | head -1); PORT="${PORT:-8560}"
+ADMIN=$(sed -n 's/^[[:space:]]*admin_port[[:space:]]\+//p' "$ETC/caripack.conf" | head -1); ADMIN="${ADMIN:-$((PORT + 1))}"
 ok=0
 for _ in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:$PORT/status" >/dev/null 2>&1; then ok=1; break; fi
+    if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:$ADMIN/status" >/dev/null 2>&1; then ok=1; break; fi
     sleep 0.5
 done
 if [ "$ok" != "1" ]; then
     journalctl -u caripack -n 20 --no-pager || true
-    die "caripack did not answer on port $PORT; see the log lines above"
+    die "caripack did not answer on ports $PORT and $ADMIN; see the log lines above"
 fi
 
 say "Done: $NEW_VERSION is running"
-echo "  status      curl -s http://127.0.0.1:$PORT/status"
+ADDR=$(hostname -I 2>/dev/null | awk '{print $1}'); ADDR="${ADDR:-127.0.0.1}"
+echo "  status page http://$ADDR:$ADMIN/   (your network only; numbers: curl -s http://127.0.0.1:$ADMIN/status)"
+echo "  streams     port $PORT (the only port a proxy should be pointed at)"
 echo "  channels    $ETC/caripack.conf   (then: systemctl restart caripack)"
 echo "  recordings  $DATA"
 echo "  log         journalctl -u caripack -f"
