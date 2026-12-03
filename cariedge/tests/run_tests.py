@@ -194,6 +194,21 @@ def t_all(binary, pack, rows, mw):
         check(get(E2, f'/t/{token(uid=9)}/test/{fresh}')[0] == 200 and status(E2)['upstream_fetches'] == before, 'the first viewer of an announced chunk still waited for upstream')
         check(get(E2, f'/t/{token()}/_announce', method='POST', body=body)[0] == 403, 'a viewer token must not announce')
 
+        # --- one viewer moving between live and replay is still one viewer
+        ta, tb, tc = token(uid=77, cc='JM'), token(uid=77, cc='JM'), token(uid=77, cc='JM')
+        ua = {'User-Agent': 'player-a'}
+        for t3 in (ta, tb, tc): check(get(E1, f'/t/{t3}/test/live/v0.m3u8', ua)[0] == 200, 'three addresses for one viewer')
+        get(E1, f'/t/{ta}/test/live/v0.m3u8', ua)                   # a request that was already on its way
+        time.sleep(2.5)
+        check(mw.reports['1']['countries'].get('JM') == 1, f"one viewer with three addresses was counted as {mw.reports['1']['countries'].get('JM')}")
+        for _ in range(9):                                          # two devices of the same kind really are two
+            get(E1, f'/t/{tb}/test/live/v0.m3u8', ua); get(E1, f'/t/{tc}/test/live/v0.m3u8', ua); time.sleep(1)
+        time.sleep(2.5)
+        check(mw.reports['1']['countries'].get('JM') == 2, f"two devices on one account were counted as {mw.reports['1']['countries'].get('JM')}")
+        get(E1, f'/t/{token(uid=77, cc="JM")}/test/live/v0.m3u8', {'User-Agent': 'player-b'})
+        time.sleep(2.5)
+        check(mw.reports['1']['countries'].get('JM') == 3, f"a different player on the account was not counted: {mw.reports['1']['countries'].get('JM')}")
+
         # --- the status port
         check(plain(E1 + 1, '/')[0] == 200 and b'<title>cariedge</title>' in plain(E1 + 1, '/')[1], 'status page')
         for h in ({'X-Forwarded-For': '1.2.3.4'}, {'Via': '1.1 x'}):

@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CARIEDGE_VERSION "0.1.0"
+#define CARIEDGE_VERSION "0.1.1"
 
 struct buf { uint8_t *d; size_t len, cap; };
 void buf_add(struct buf *b, const void *p, size_t n);
@@ -87,7 +87,7 @@ void cache_sweep(void);                                               /* age and
 bool upstream_url(const char *rel, char *url, size_t len);
 
 /* ---- sessions (serve.c) ----------------------------------------------- */
-void session_touch(const struct token *t, const char *channel, size_t bytes);
+void session_touch(const struct token *t, uint64_t who, const char *channel, size_t bytes);
 bool channel_active(const char *channel);
 /* Counts into JSON: "sessions":N,"channels":{..},"countries":{..} (no braces around) */
 void sessions_json(struct buf *b);

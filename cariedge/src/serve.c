@@ -30,26 +30,44 @@
 
 /* ---- sessions: who is watching what ----------------------------------- */
 #define SBUCKETS 16384
-struct sess { struct sess *next; uint64_t id; int64_t last_ms; char ch[64]; char cc[4]; };
+/* One entry per token in use. A player gets a new token whenever it moves between
+ * live and replay or renews its address, so a new token from the same subscriber,
+ * address and player takes the place of the older one instead of adding a viewer.
+ * If the older token is still being used after that, it is a second device of the
+ * same kind behind the same address, and it counts again. */
+struct sess { struct sess *next; uint64_t id, who; int64_t last_ms, gone_ms; char ch[64]; char cc[4]; };
 static struct sess *stab[SBUCKETS];
 static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
 #define SESSION_ALIVE_MS 30000
+#define SESSION_LATE_MS  6000       /* requests already on their way when the player moved on */
 
-void session_touch(const struct token *t, const char *channel, size_t bytes)
+static uint64_t mix(uint64_t h, const void *d, size_t n)
+{
+    for (const uint8_t *p = d; n--; p++) { h ^= *p; h *= 1099511628211ULL; }
+    return h;
+}
+
+void session_touch(const struct token *t, uint64_t who, const char *channel, size_t bytes)
 {
     __atomic_fetch_add(&g.bytes_out, bytes, __ATOMIC_RELAXED);
     if (!strcmp(t->scope, "*")) return;                 /* another edge, not a viewer */
+    who = mix(who, &t->uid, sizeof t->uid);
+    int64_t now = now_ms();
     pthread_mutex_lock(&smu);
     struct sess *s = stab[t->id % SBUCKETS];
     while (s && s->id != t->id) s = s->next;
     if (!s) {
+        for (int i = 0; i < SBUCKETS; i++)
+            for (struct sess *o = stab[i]; o; o = o->next)
+                if (o->who == who && !o->gone_ms) o->gone_ms = now;
         s = calloc(1, sizeof *s);
         s->id = t->id;
+        s->who = who;
         snprintf(s->cc, sizeof s->cc, "%s", t->cc);
         s->next = stab[t->id % SBUCKETS]; stab[t->id % SBUCKETS] = s;
-    }
+    } else if (s->gone_ms && now - s->gone_ms > SESSION_LATE_MS) s->gone_ms = 0;
     snprintf(s->ch, sizeof s->ch, "%s", channel);
-    s->last_ms = now_ms();
+    s->last_ms = now;
     pthread_mutex_unlock(&smu);
 }
 
@@ -97,8 +115,9 @@ void sessions_json(struct buf *b)
         for (struct sess **pp = &stab[i]; *pp; ) {
             struct sess *s = *pp;
             if (now - s->last_ms > SESSION_ALIVE_MS) { *pp = s->next; free(s); continue; }
-            total++; bump(ch, &nch, 512, s->ch); bump(cc, &ncc, 300, s->cc[0] ? s->cc : "XX");
             pp = &s->next;
+            if (s->gone_ms) continue;
+            total++; bump(ch, &nch, 512, s->ch); bump(cc, &ncc, 300, s->cc[0] ? s->cc : "XX");
         }
     pthread_mutex_unlock(&smu);
     buf_printf(b, "\"sessions\":%d,\"channels\":{", total);
@@ -214,8 +233,11 @@ static bool safe_rel(const char *s)
 }
 
 /* Returns false when the connection should close. */
-static bool handle(SSL *ssl, char *req, size_t hlen, size_t have)
+static bool handle(SSL *ssl, uint64_t who, char *req, size_t hlen, size_t have)
 {
+    const char *ua = strcasestr(req, "\r\nUser-Agent:");
+    if (ua && (size_t)(ua - req) < hlen) who = mix(who, ua + 13, strcspn(ua + 13, "\r"));
+
     char method[8] = "", path[1500] = "";
     if (sscanf(req, "%7s %1499s", method, path) != 2) return false;
     bool head = !strcmp(method, "HEAD");
@@ -283,7 +305,7 @@ static bool handle(SSL *ssl, char *req, size_t hlen, size_t have)
     bool ok;
     if (st == 200) {
         ok = respond(ssl, head, 200, type, cache, b.d, b.len, true);
-        session_touch(&t, name, head ? 0 : b.len);
+        session_touch(&t, who, name, head ? 0 : b.len);
     } else ok = say(ssl, head, st == 404 ? 404 : (st == 503 ? 503 : 502), st == 404 ? "not found\n" : "the stream is not reachable right now\n", true);
     free(b.d);
     return ok;
@@ -296,6 +318,12 @@ static void *conn_thread(void *arg)
     SSL *ssl = SSL_new(srv_ctx);
     pthread_rwlock_unlock(&ctx_lock);
     SSL_set_fd(ssl, fd);
+    uint64_t who = 1469598103934665603ULL;
+    struct sockaddr_storage pa; socklen_t pl = sizeof pa;
+    if (getpeername(fd, (struct sockaddr *)&pa, &pl) == 0) {
+        if (pa.ss_family == AF_INET) who = mix(who, &((struct sockaddr_in *)&pa)->sin_addr, 4);
+        else if (pa.ss_family == AF_INET6) who = mix(who, &((struct sockaddr_in6 *)&pa)->sin6_addr, 16);
+    }
     if (SSL_accept(ssl) == 1) {
         char *buf = malloc(16385);
         size_t have = 0;
@@ -309,7 +337,7 @@ static void *conn_thread(void *arg)
             }
             size_t hlen = (size_t)(end - buf) + 4;
             bool is_post = !strncmp(buf, "POST", 4);
-            if (!handle(ssl, buf, hlen, have) || is_post || g.stop) break;
+            if (!handle(ssl, who, buf, hlen, have) || is_post || g.stop) break;
             memmove(buf, buf + hlen, have - hlen);
             have -= hlen;
         }
