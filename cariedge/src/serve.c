@@ -2,6 +2,7 @@
  * cariedge - the HTTPS server viewers talk to
  *
  *   /t/TOKEN/NAME/live/master.m3u8        (and every address the packager has)
+ *   /t/TOKEN/vod1_movie-4/master.m3u8     (a film or episode from VOD server 1)
  *   /health
  *
  * One thread per connection, connections kept open between requests.
@@ -283,12 +284,36 @@ static bool handle(SSL *ssl, uint64_t who, char *req, size_t hlen, size_t have)
     char rel[1400];
     snprintf(rel, sizeof rel, "%s/%s", name, rest);
     if (!safe_rel(rel)) return say(ssl, head, 404, "not found\n", true);
-    channel_seen(name);
+    bool film = vod_name(name, NULL, NULL);
+    if (!film) channel_seen(name);
 
     size_t n = strlen(rest);
     struct blob b; bool hit = false; int st;
     const char *type; char cache[64];
-    if (!strncmp(rest, "c/", 2) && n > 6 && (!strcmp(rest + n - 4, ".m4s") || !strcmp(rest + n - 4, ".mp4"))) {
+    if (film) {
+        /* a film or an episode: one folder of playlists, .ts segments and subtitles, and its key */
+        bool flat = !strchr(rest, '/');
+        if (flat && n > 3 && !strcmp(rest + n - 3, ".ts")) {
+            st = cache_chunk(rel, &b, &hit);
+            type = "video/mp2t";
+            snprintf(cache, sizeof cache, "private, max-age=86400, immutable");
+        } else if (flat && n > 4 && !strcmp(rest + n - 4, ".vtt")) {
+            st = cache_chunk(rel, &b, &hit);
+            type = "text/vtt; charset=utf-8";
+            snprintf(cache, sizeof cache, "private, max-age=3600");
+        } else if (!strncmp(rest, "k/", 2) && n > 6 && !strcmp(rest + n - 4, ".key") && !strchr(rest + 2, '/')) {
+            char id[64];
+            snprintf(id, sizeof id, "%.*s", (int)(n - 6), rest + 2);
+            if (!vod_key_known(name, id)) return say(ssl, head, 404, "not found\n", true);
+            st = cache_small(rel, &b, &hit, true);
+            type = "application/octet-stream";
+            snprintf(cache, sizeof cache, "private, no-store");
+        } else if (flat && n > 5 && !strcmp(rest + n - 5, ".m3u8")) {
+            st = cache_small(rel, &b, &hit, false);
+            type = "application/vnd.apple.mpegurl";
+            snprintf(cache, sizeof cache, "private, max-age=%d", b.max_age > 0 ? b.max_age : 1);
+        } else return say(ssl, head, 404, "not found\n", true);
+    } else if (!strncmp(rest, "c/", 2) && n > 6 && (!strcmp(rest + n - 4, ".m4s") || !strcmp(rest + n - 4, ".mp4"))) {
         st = cache_chunk(rel, &b, &hit);
         type = "video/mp4";
         snprintf(cache, sizeof cache, "private, max-age=%d, immutable", g.keep_hours * 3600);

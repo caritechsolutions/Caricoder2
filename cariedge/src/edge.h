@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CARIEDGE_VERSION "0.1.1"
+#define CARIEDGE_VERSION "0.2.0"
 
 struct buf { uint8_t *d; size_t len, cap; };
 void buf_add(struct buf *b, const void *p, size_t n);
@@ -23,9 +23,11 @@ int64_t now_ms(void);
 #define MAX_KEYS     8
 #define MAX_REVOKED  512
 #define MAX_CHILDREN 32
+#define MAX_VOD      8
 
 struct sign_key { char kid[12]; uint8_t key[64]; int len; };
 struct revoked  { long long uid; int64_t before; };          /* tokens of uid issued at or before */
+struct vod_origin { int id; char url[256]; };                /* a VOD server: films and episodes */
 
 struct edge {
     char name[64];
@@ -49,6 +51,7 @@ struct edge {
     struct revoked revoked[MAX_REVOKED]; int n_revoked;
     char parent[256];
     char children[MAX_CHILDREN][200]; int n_children;
+    struct vod_origin vod[MAX_VOD]; int n_vod;
     int report_s;
     int64_t last_report_ok_ms;
     char report_note[200];
@@ -85,6 +88,11 @@ int  cache_chunk(const char *rel, struct blob *out, bool *hit);
 int  cache_small(const char *rel, struct blob *out, bool *hit, bool is_key);
 void cache_sweep(void);                                               /* age and size limits */
 bool upstream_url(const char *rel, char *url, size_t len);
+/* Films and episodes are addressed as vod<server>_<folder>/<file>, e.g. vod1_movie-4/master.m3u8.
+ * True for such a name; the server's number and the folder are given back. */
+bool vod_name(const char *name, int *server, const char **folder);
+/* Whether a playlist of this title named this key (or the key is named after the folder). */
+bool vod_key_known(const char *name, const char *id);
 
 /* ---- sessions (serve.c) ----------------------------------------------- */
 void session_touch(const struct token *t, uint64_t who, const char *channel, size_t bytes);

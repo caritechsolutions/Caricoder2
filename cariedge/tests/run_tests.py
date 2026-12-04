@@ -9,7 +9,7 @@ ROOT = os.path.dirname(HERE)
 PACK = os.path.join(ROOT, '..', 'caripack', 'caripack')
 BINARIES = [os.path.join(ROOT, 'cariedge-asan'), os.path.join(ROOT, 'cariedge')]
 WORK = tempfile.mkdtemp(prefix='cariedge-test-')
-P_PORT, P_ADMIN, UDP, MW, E1, E2 = 18660, 18661, 15020, 18665, 18670, 18680
+P_PORT, P_ADMIN, UDP, MW, E1, E2, VOD = 18660, 18661, 15020, 18665, 18670, 18680, 18690
 KEY = bytes(range(32))
 failures = []
 NOVERIFY = ssl.create_default_context(); NOVERIFY.check_hostname = False; NOVERIFY.verify_mode = ssl.CERT_NONE
@@ -52,7 +52,8 @@ class Middleware:
                 rep = json.loads(body)
                 mw.reports[eid] = rep
                 out = {'ok': True, 'interval': 2, 'keys': [{'kid': 'k1', 'key': KEY.hex()}], 'revoked': mw.revoked,
-                       'parent': f'https://127.0.0.1:{E1}' if eid == '2' else '', 'children': [f'https://127.0.0.1:{E2}'] if eid == '1' else []}
+                       'parent': f'https://127.0.0.1:{E1}' if eid == '2' else '', 'children': [f'https://127.0.0.1:{E2}'] if eid == '1' else [],
+                       'vod': [{'id': 1, 'url': f'http://127.0.0.1:{VOD}/'}, {'id': 9, 'url': 'ftp://nonsense'}]}
                 if mw.cert and rep.get('cert_sha') != mw.cert['sha']: out['cert'] = mw.cert
                 data = json.dumps(out).encode()
                 self.send_response(200); self.send_header('Content-Type', 'application/json')
@@ -61,6 +62,100 @@ class Middleware:
         self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', MW), H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
     def stop(self): self.srv.shutdown(); self.srv.server_close()
+
+# ---------------------------------------------------------------- a stand-in VOD server
+class VodServer:
+    """Three titles laid out as the VOD server lays them out: one folder each, HLS with .ts
+    segments. movie-4's key is named by an address on the VOD server, movie-5's by one on
+    the middleware (and under another name), movie-6 has no key."""
+    def __init__(self):
+        self.hits = {}
+        self.files = {}
+        self.keys = {'movie-4': bytes(range(16)), 'feature-five': bytes(range(16, 32))}
+        for title, keyline in (('movie-4', '#EXT-X-KEY:METHOD=AES-128,URI="/api/drm/key/movie-4",IV=0x000102030405060708090a0b0c0d0e0f\n'),
+                               ('movie-5', '#EXT-X-KEY:METHOD=AES-128,URI="https://mw.example.com/api/v1/drm/key/feature-five?server_id=1",IV=0x0f0e0d0c0b0a09080706050403020100\n'),
+                               ('movie-6', '')):
+            self.files[f'/content/{title}/master.m3u8'] = (b'#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="eng",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="eng",URI="sub_0_eng.vtt"\n'
+                                                            b'#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,SUBTITLES="subs"\nstream_720p.m3u8\n')
+            self.files[f'/content/{title}/stream_720p.m3u8'] = ('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n' + keyline +
+                                                                 ''.join(f'#EXTINF:6.0,\nstream_720p_{i:04d}.ts\n' for i in range(3)) + '#EXT-X-ENDLIST\n').encode()
+            for i in range(3): self.files[f'/content/{title}/stream_720p_{i:04d}.ts'] = hashlib.sha256(f'{title}{i}'.encode()).digest() * (3000 + i)
+            self.files[f'/content/{title}/sub_0_eng.vtt'] = b'WEBVTT\n\n00:00.000 --> 00:02.000\nHello\n'
+            self.files[f'/content/{title}/thumbnails/sprite.jpg'] = b'jpeg'
+        vod = self
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                vod.hits[self.path] = vod.hits.get(self.path, 0) + 1
+                d = vod.files.get(self.path)
+                if d is None and self.path.startswith('/api/drm/key/'): d = vod.keys.get(self.path[13:])
+                if d is None: self.send_response(404); self.send_header('Content-Length', '0'); self.end_headers(); return
+                self.send_response(200); self.send_header('Content-Length', str(len(d))); self.end_headers(); self.wfile.write(d)
+        self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', VOD), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+    def stop(self): self.srv.shutdown(); self.srv.server_close()
+
+def t_vod(vod, d1, d2):
+    """Films and episodes through the edges."""
+    vod.hits.clear()
+    t4 = token(scope='vod1_movie-4', uid=41, cc='TT')
+    base = f'/t/{t4}/vod1_movie-4'
+    st, got, hdr = get(E1, base + '/master.m3u8')
+    check(st == 200 and got == vod.files['/content/movie-4/master.m3u8'], f'a film\'s master playlist through the edge: {st}')
+    st, got, hdr = get(E1, base + '/stream_720p.m3u8')
+    text = got.decode()
+    check(st == 200 and '#EXT-X-KEY:METHOD=AES-128,URI="k/movie-4.key",IV=0x000102030405060708090a0b0c0d0e0f' in text, f'the key address was not rewritten: {text!r}')
+    check('/api/drm/key' not in text and text.count('.ts') == 3 and text.endswith('#EXT-X-ENDLIST\n'), 'the rest of the playlist must be untouched')
+    check('max-age=60' in hdr['Cache-Control'], f"a film's playlist is reusable for a minute: {hdr['Cache-Control']}")
+    # segments: what the VOD server has, stored once, never fetched twice
+    seg = vod.files['/content/movie-4/stream_720p_0001.ts']
+    st, got, hdr = get(E1, base + '/stream_720p_0001.ts')
+    check(st == 200 and got == seg and hdr['Content-Type'] == 'video/mp2t' and 'immutable' in hdr['Cache-Control'], f'a segment through the edge: {st}')
+    check(os.path.getsize(os.path.join(d1, 'vod1_movie-4', 'stream_720p_0001.ts')) == len(seg), 'the segment was not stored')
+    check(get(E1, f"/t/{token(scope='vod1_movie-4', uid=42)}/vod1_movie-4/stream_720p_0001.ts")[1] == seg and vod.hits['/content/movie-4/stream_720p_0001.ts'] == 1, 'a stored segment was fetched again')
+    st, got, hdr = get(E1, base + '/sub_0_eng.vtt')
+    check(st == 200 and got.startswith(b'WEBVTT') and hdr['Content-Type'].startswith('text/vtt'), 'subtitles through the edge')
+    # the key: through the edge, under the token, never on disk
+    st, got, hdr = get(E1, base + '/k/movie-4.key')
+    check(st == 200 and got == vod.keys['movie-4'] and 'no-store' in hdr['Cache-Control'], f'the key through the edge: {st}')
+    check(not os.path.exists(os.path.join(d1, 'vod1_movie-4', 'k')), 'a key was written to disk')
+    # the second edge fetches from the first, not from the VOD server
+    st, got, _ = get(E2, base + '/stream_720p_0001.ts')
+    check(st == 200 and got == seg and vod.hits['/content/movie-4/stream_720p_0001.ts'] == 1, 'the second edge did not use the first edge\'s copy')
+    check(os.path.exists(os.path.join(d2, 'vod1_movie-4', 'stream_720p_0001.ts')), 'the second edge did not store the segment')
+    check('URI="k/movie-4.key"' in get(E2, base + '/stream_720p.m3u8')[1].decode() and get(E2, base + '/k/movie-4.key')[1] == vod.keys['movie-4'], 'playlist and key through the second edge')
+    # a token is for one title, and only for what a title is made of
+    for path, why in ((f'/t/{t4}/vod1_movie-5/master.m3u8', 'another title'), (f'/t/{t4}/test/live/master.m3u8', 'a channel'),
+                      (f"/t/{token()}/vod1_movie-4/master.m3u8", 'a channel token on a film'), (f"/t/{token(scope='vod1_movie-4', life=-5)}/vod1_movie-4/master.m3u8", 'expired')):
+        st = get(E1, path)[0]
+        check(st == 403, f'{why}: expected 403, got {st}')
+    for path in ('/thumbnails/sprite.jpg', '/k/feature-five.key', '/k/movie-5.key', '/stream_720p_0001.mp4', '/c/v0/1/2.m4s', '/live/master.m3u8', '/k/../x.key'):
+        st = get(E1, base + path)[0]
+        check(st == 404, f'{path}: expected 404, got {st}')
+    check(get(E1, f"/t/{token(scope='vod7_movie-4')}/vod7_movie-4/master.m3u8")[0] in (502, 503), 'a VOD server the middleware has not named')
+    check(get(E1, f"/t/{token(scope='vod1_nothing')}/vod1_nothing/master.m3u8")[0] == 404, 'a title the VOD server does not have')
+    # a key named by an address on the middleware, under another name than the folder
+    t5 = token(scope='vod1_movie-5', uid=43)
+    b5 = f'/t/{t5}/vod1_movie-5'
+    check(get(E2, b5 + '/k/feature-five.key')[0] == 404, 'a key is given only once a playlist of the title has named it')
+    text = get(E2, b5 + '/stream_720p.m3u8')[1].decode()
+    check('URI="k/feature-five.key",IV=0x0f0e0d0c0b0a09080706050403020100' in text and 'mw.example.com' not in text, f'a middleware key address was not rewritten: {text!r}')
+    check(get(E2, b5 + '/k/feature-five.key')[1] == vod.keys['feature-five'] and get(E1, b5 + '/k/feature-five.key')[1] == vod.keys['feature-five'], 'the key named by the playlist')
+    # a title with no key is left as it is
+    t6 = token(scope='vod1_movie-6', uid=44)
+    check(get(E1, f'/t/{t6}/vod1_movie-6/stream_720p.m3u8')[1] == vod.files['/content/movie-6/stream_720p.m3u8'], 'a playlist with no key must pass unchanged')
+    # viewers of films are counted like any others
+    time.sleep(2.5)
+    check(status(E1)['channels'].get('vod1_movie-4', 0) >= 1 and len(status(E1)['vod']) == 1, f"films in the status: {status(E1)['channels']} {status(E1)['vod']}")
+    # films outlive the timeshift window (2 hours here); live chunks do not. Watching a film again counts as use.
+    film = os.path.join(d1, 'vod1_movie-4', 'stream_720p_0001.ts')
+    live = next(os.path.join(d, f) for d, _, fs in os.walk(os.path.join(d1, 'test')) for f in fs if f.endswith('.m4s'))
+    long_ago = time.time() - 3 * 3600
+    os.utime(film, (long_ago, long_ago)); os.utime(live, (long_ago, long_ago))
+    time.sleep(3)
+    check(os.path.exists(film) and not os.path.exists(live), 'after the timeshift window: the film stays, the live chunk goes')
+    get(E1, base + '/stream_720p_0001.ts')
+    check(time.time() - os.path.getmtime(film) < 60, 'watching a stored segment did not mark it as used')
 
 class Proc:
     def __init__(self, cmd, log):
@@ -116,7 +211,7 @@ def record():
 def chunk_path(row, track='v0'): return f'c/{track}/{row[1] // 3600000}/{row[0]}.m4s'
 
 # ---------------------------------------------------------------- the test
-def t_all(binary, pack, rows, mw):
+def t_all(binary, pack, rows, mw, vod):
     for n in (1, 2):
         shutil.rmtree(os.path.join(WORK, f'cache{n}'), ignore_errors=True)
         for f in (f'e{n}-cert.pem', f'e{n}-key.pem'):
@@ -193,6 +288,9 @@ def t_all(binary, pack, rows, mw):
         before = status(E2)['upstream_fetches']
         check(get(E2, f'/t/{token(uid=9)}/test/{fresh}')[0] == 200 and status(E2)['upstream_fetches'] == before, 'the first viewer of an announced chunk still waited for upstream')
         check(get(E2, f'/t/{token()}/_announce', method='POST', body=body)[0] == 403, 'a viewer token must not announce')
+
+        # --- films and episodes
+        t_vod(vod, d1, d2)
 
         # --- one viewer moving between live and replay is still one viewer
         ta, tb, tc = token(uid=77, cc='JM'), token(uid=77, cc='JM'), token(uid=77, cc='JM')
@@ -271,16 +369,17 @@ def main():
     if open(os.path.join(ROOT, 'src', 'page.inc'), encoding='utf-8').read() != mkpage.make():
         print('FAIL  src/page.inc is stale: run tools/mkpage.py'); return 1
     mw = Middleware()
+    vod = VodServer()
     pack, rows = record()
     try:
         for b in binaries:
             label = f'edge ({os.path.basename(b)})'
             try:
-                t_all(b, pack, rows, mw); print(f'PASS  {label}')
+                t_all(b, pack, rows, mw, vod); print(f'PASS  {label}')
             except Exception as ex:
                 print(f'FAIL  {label}: {ex}'); failures.append(label)
     finally:
-        pack.stop(); mw.stop()
+        pack.stop(); mw.stop(); vod.stop()
     print(f'\n{len(failures)} failed' if failures else '\nall passed')
     if not failures: shutil.rmtree(WORK, ignore_errors=True)
     else: print('work kept in', WORK)

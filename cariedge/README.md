@@ -17,6 +17,13 @@ edge a viewer uses; apps never hold an edge address.
   (`prefetch all` fetches everything).
 - **Where it fetches from.** `origin` (the packager) for the edge beside it; otherwise the
   parent edge the middleware names.
+- **Films and episodes.** A name like `vod1_movie-4` is folder `movie-4` on VOD server 1
+  (the middleware names the VOD servers in its answer to each report). The edge with an
+  `origin` fetches from the VOD server itself; the others from their parent. Segments
+  (`.ts`) and subtitles stay on disk until room is needed, least recently watched first.
+  A playlist's key address is rewritten to `k/ID.key`, so the key is fetched through the
+  edge under the viewer's token; it is given only for a key the title's own playlist
+  named, and never written to disk. Folder names cannot contain a dot.
 - **Reports.** Every few seconds it tells the middleware its viewers (by channel and
   country), bandwidth and health, and receives signing keys, cancelled sessions, its
   parent and children, and the certificate.
@@ -28,4 +35,4 @@ Install and upgrade: see the top of `install.sh`. Settings: see the top of `src/
 Tests: `make test` (needs ffmpeg and a built `../caripack`).
 
 Limits of this version: one thread per connection (`max_connections`, 4000 by default);
-no byte-range requests (the players do not use them with these playlists); one upstream.
+no byte-range requests (the players do not use them with these playlists).

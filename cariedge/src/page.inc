@@ -41,7 +41,7 @@
 " c.appendChild(card('Disk free',gb(s.disk_free_bytes),'of '+gb(s.disk_total_bytes)));\n"
 " c.appendChild(card('Running for',dur(s.uptime)));\n"
 " rows('ch',s.channels,'nobody watching');rows('cc',s.countries,'nobody watching');\n"
-" var info={'Fetches from':s.upstream||'(waiting for the middleware to name a parent)','Middleware':s.middleware,\n"
+" var info={'Fetches from':s.upstream||'(waiting for the middleware to name a parent)','Films and episodes from':(s.vod&&s.vod.length)?s.vod.join(', '):'(no VOD server named by the middleware)','Middleware':s.middleware,\n"
 "  'Last answer from the middleware':s.middleware_seconds_ago<0?'never':s.middleware_seconds_ago+' s ago','Signing keys held':s.keys,\n"
 "  'Edges fed by this one':s.children,'Certificate':s.cert_sha==='self-signed'?'self-signed (waiting for a real one)':'installed','Refused (bad token)':s.denied,\n"
 "  'Upstream errors':s.upstream_errors};\n"

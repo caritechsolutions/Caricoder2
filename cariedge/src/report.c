@@ -60,6 +60,16 @@ static void take_reply(const char *text)
     a = json_get(d, 0, "children");
     for (int i = a >= 0 ? d->node[a].first_child : -1; i >= 0 && g.n_children < MAX_CHILDREN; i = d->node[i].next)
         if (d->node[i].type == JSON_STRING) snprintf(g.children[g.n_children++], sizeof g.children[0], "%s", d->node[i].str);
+    g.n_vod = 0;
+    a = json_get(d, 0, "vod");
+    for (int i = a >= 0 ? d->node[a].first_child : -1; i >= 0 && g.n_vod < MAX_VOD; i = d->node[i].next) {
+        const char *u = json_get_str(d, i, "url", "");
+        size_t ul = strlen(u);
+        while (ul && u[ul - 1] == '/') ul--;
+        if ((strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) || ul >= sizeof g.vod[0].url) continue;
+        g.vod[g.n_vod].id = (int)json_get_num(d, i, "id", 0);
+        snprintf(g.vod[g.n_vod++].url, sizeof g.vod[0].url, "%.*s", (int)ul, u);
+    }
     int iv = (int)json_get_num(d, 0, "interval", 10);
     g.report_s = iv < 2 ? 2 : iv > 120 ? 120 : iv;
     pthread_rwlock_unlock(&g.lock);
@@ -95,6 +105,9 @@ static void status_json(struct buf *b, bool for_middleware)
     sessions_json(b);
     if (!for_middleware) {
         pthread_rwlock_rdlock(&g.lock);
+        buf_str(b, ",\"vod\":[");
+        for (int i = 0; i < g.n_vod; i++) buf_printf(b, "%s\"%s\"", i ? "," : "", (g.origin[0] || !g.parent[0]) ? g.vod[i].url : g.parent);
+        buf_str(b, "]");
         buf_printf(b, ",\"upstream\":\"%s\",\"middleware\":\"%s\",\"keys\":%d,\"children\":%d,\"middleware_seconds_ago\":%lld,\"note\":\"%s\"",
                    g.origin[0] ? g.origin : (g.parent[0] ? g.parent : ""), g.middleware, g.n_keys, g.n_children,
                    g.last_report_ok_ms ? (long long)((now_ms() - g.last_report_ok_ms) / 1000) : -1LL, g.report_note);
