@@ -4,6 +4,7 @@
 #include "edge.h"
 
 #include <errno.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -73,6 +74,16 @@ static bool c_write(struct conn *c, const void *p, size_t n)
     return true;
 }
 
+/* A server named by its address on the local network (a VOD server beside the edge):
+ * a certificate cannot name such an address, so there is nothing to check it against. */
+static bool private_address(const char *host)
+{
+    struct in_addr a;
+    if (inet_pton(AF_INET, host, &a) != 1) return false;
+    uint32_t ip = ntohl(a.s_addr);
+    return (ip >> 24) == 10 || (ip >> 24) == 127 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8;
+}
+
 int http_fetch(const char *url, const struct fetch_opts *o, struct buf *out, char *cache_ctl, size_t cc_len)
 {
     bool tls = !strncmp(url, "https://", 8);
@@ -106,7 +117,7 @@ int http_fetch(const char *url, const struct fetch_opts *o, struct buf *out, cha
         c.ssl = SSL_new(client_ctx());
         SSL_set_fd(c.ssl, c.fd);
         SSL_set_tlsext_host_name(c.ssl, host);
-        if (g.verify) { SSL_set_verify(c.ssl, SSL_VERIFY_PEER, NULL); SSL_set1_host(c.ssl, host); }
+        if (g.verify && !private_address(host)) { SSL_set_verify(c.ssl, SSL_VERIFY_PEER, NULL); SSL_set1_host(c.ssl, host); }
         if (SSL_connect(c.ssl) != 1) goto done;
     }
     {

@@ -9,7 +9,7 @@ ROOT = os.path.dirname(HERE)
 PACK = os.path.join(ROOT, '..', 'caripack', 'caripack')
 BINARIES = [os.path.join(ROOT, 'cariedge-asan'), os.path.join(ROOT, 'cariedge')]
 WORK = tempfile.mkdtemp(prefix='cariedge-test-')
-P_PORT, P_ADMIN, UDP, MW, E1, E2, VOD = 18660, 18661, 15020, 18665, 18670, 18680, 18690
+P_PORT, P_ADMIN, UDP, MW, E1, E2, VOD, VODS = 18660, 18661, 15020, 18665, 18670, 18680, 18690, 18692
 KEY = bytes(range(32))
 failures = []
 NOVERIFY = ssl.create_default_context(); NOVERIFY.check_hostname = False; NOVERIFY.verify_mode = ssl.CERT_NONE
@@ -53,7 +53,8 @@ class Middleware:
                 mw.reports[eid] = rep
                 out = {'ok': True, 'interval': 2, 'keys': [{'kid': 'k1', 'key': KEY.hex()}], 'revoked': mw.revoked,
                        'parent': f'https://127.0.0.1:{E1}' if eid == '2' else '', 'children': [f'https://127.0.0.1:{E2}'] if eid == '1' else [],
-                       'vod': [{'id': 1, 'url': f'http://127.0.0.1:{VOD}/'}, {'id': 9, 'url': 'ftp://nonsense'}]}
+                       'vod': [{'id': 1, 'url': f'http://127.0.0.1:{VOD}/'}, {'id': 9, 'url': 'ftp://nonsense'},
+                               {'id': 2, 'url': f'https://127.0.0.1:{VODS}'}, {'id': 3, 'url': f'https://localhost:{VODS}'}]}
                 if mw.cert and rep.get('cert_sha') != mw.cert['sha']: out['cert'] = mw.cert
                 data = json.dumps(out).encode()
                 self.send_response(200); self.send_header('Content-Type', 'application/json')
@@ -93,7 +94,15 @@ class VodServer:
                 self.send_response(200); self.send_header('Content-Length', str(len(d))); self.end_headers(); self.wfile.write(d)
         self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', VOD), H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-    def stop(self): self.srv.shutdown(); self.srv.server_close()
+        # the same titles over HTTPS with a certificate nobody signed, as a VOD server on the local network has
+        ck, cc = os.path.join(WORK, 'vod-key.pem'), os.path.join(WORK, 'vod-cert.pem')
+        sh(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', ck, '-out', cc, '-days', '2', '-subj', '/CN=vod.test.example'])
+        self.tls = http.server.ThreadingHTTPServer(('127.0.0.1', VODS), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cc, ck)
+        self.tls.socket = ctx.wrap_socket(self.tls.socket, server_side=True)
+        threading.Thread(target=self.tls.serve_forever, daemon=True).start()
+    def stop(self):
+        for s in (self.srv, self.tls): s.shutdown(); s.server_close()
 
 def t_vod(vod, d1, d2):
     """Films and episodes through the edges."""
@@ -133,6 +142,9 @@ def t_vod(vod, d1, d2):
         st = get(E1, base + path)[0]
         check(st == 404, f'{path}: expected 404, got {st}')
     check(get(E1, f"/t/{token(scope='vod7_movie-4')}/vod7_movie-4/master.m3u8")[0] in (502, 503), 'a VOD server the middleware has not named')
+    # certificates (the first edge checks them): a VOD server named by a local address has none to check; one named by a host name must have a good one
+    check(get(E1, f"/t/{token(scope='vod2_movie-6')}/vod2_movie-6/master.m3u8")[0] == 200, 'HTTPS to a VOD server named by its local address')
+    check(get(E1, f"/t/{token(scope='vod3_movie-6')}/vod3_movie-6/master.m3u8")[0] == 502, 'HTTPS to a VOD server named by a host name with a certificate nobody signed must be refused')
     check(get(E1, f"/t/{token(scope='vod1_nothing')}/vod1_nothing/master.m3u8")[0] == 404, 'a title the VOD server does not have')
     # a key named by an address on the middleware, under another name than the folder
     t5 = token(scope='vod1_movie-5', uid=43)
@@ -146,7 +158,7 @@ def t_vod(vod, d1, d2):
     check(get(E1, f'/t/{t6}/vod1_movie-6/stream_720p.m3u8')[1] == vod.files['/content/movie-6/stream_720p.m3u8'], 'a playlist with no key must pass unchanged')
     # viewers of films are counted like any others
     time.sleep(2.5)
-    check(status(E1)['channels'].get('vod1_movie-4', 0) >= 1 and len(status(E1)['vod']) == 1, f"films in the status: {status(E1)['channels']} {status(E1)['vod']}")
+    check(status(E1)['channels'].get('vod1_movie-4', 0) >= 1 and len(status(E1)['vod']) == 3, f"films in the status: {status(E1)['channels']} {status(E1)['vod']}")
     # films outlive the timeshift window (2 hours here); live chunks do not. Watching a film again counts as use.
     film = os.path.join(d1, 'vod1_movie-4', 'stream_720p_0001.ts')
     live = next(os.path.join(d, f) for d, _, fs in os.walk(os.path.join(d1, 'test')) for f in fs if f.endswith('.m4s'))
@@ -217,7 +229,7 @@ def t_all(binary, pack, rows, mw, vod):
         for f in (f'e{n}-cert.pem', f'e{n}-key.pem'):
             if os.path.exists(os.path.join(WORK, f)): os.remove(os.path.join(WORK, f))
     mw.reports.clear(); mw.revoked = []; mw.cert = None
-    e1, d1 = edge(binary, 1, E1, f'origin http://127.0.0.1:{P_PORT}\nsweep_seconds 2\n')
+    e1, d1 = edge(binary, 1, E1, f'origin http://127.0.0.1:{P_PORT}\nsweep_seconds 2\nverify yes\n')
     e2, d2 = edge(binary, 2, E2)
     try:
         s, e = rows[1][1] // 1000, (rows[4][1] + rows[4][2]) // 1000

@@ -21,7 +21,8 @@
  *   key /etc/cariedge/key.pem      until then the edge makes a self-signed one
  *   max_connections 4000
  *   prefetch active|all            which announced chunks to fetch ahead of viewers
- *   verify yes|no                  check certificates of the middleware and the parent
+ *   verify yes|no                  check certificates of the middleware, the parent and VOD servers
+ *                                  (never for a server named by a local network address)
  */
 #include "edge.h"
 
