@@ -32,6 +32,24 @@
 #       is given those, restarts, and what it sends is listened to; one that
 #       then sends something wrong gets its previous settings back.
 #
+#   curl -fsSL .../scripts/flussonic-channel.sh | sudo bash -s -- --chains
+#       every chain in Flussonic's config (a stream, the ladder of
+#       renditions made from it, the hotel version made from the ladder):
+#       can the three be moved together, and if not, why
+#   curl -fsSL .../scripts/flussonic-channel.sh | sudo bash -s -- NAME [NAME..] --chain
+#       (NAME is any of the three; DRY=1 shows what would be made.) The
+#       ladder becomes a channel that reads the source itself and sends its
+#       renditions, one program each, to an address of its own:
+#       ABR_BLOCK.N (224.200.1.N, one N a channel, kept in
+#       /var/lib/caricoder3/abr-addresses.json), port ABR_PORT (5000), out of
+#       the interface the hotel address goes out of (or ABR_IFACE). It is
+#       started and checked FIRST, beside Flussonic's. Then the hotel version
+#       is made to read the ladder's first rendition from this server, the
+#       three streams are switched off in Flussonic, the first stage and the
+#       hotel version switched on, and each output listened to as --move
+#       does. Anything wrong: the channels off, the three streams on again in
+#       Flussonic, and the run stops.
+#
 # What it moves: a stream that takes its source from the network (udp://,
 # mpts-udp://, rtp://, srt://, http:// TS, an HLS playlist), copies or re-encodes to at
 # most one video rendition, and sends to udp:// addresses. Anything else
@@ -65,6 +83,8 @@ move = "--move" in args
 udp_ids = "--udp-ids" in args
 start = "--start" in args
 listing = "--list" in args
+chain_mode = "--chain" in args
+chain_list = "--chains" in args
 names = [a for a in args if not a.startswith("--")]
 dry = dry not in ("", "0")
 cfg = json.load(open(cfg_path))
@@ -162,8 +182,35 @@ def relay_inputs(base, name, streams):
         return None, f"its source, Flussonic's {base}, has no input"
     return ins, None
 
-def plan(name, lines, streams):
-    """(channel config, outputs, notes) or (None, None, [why not])"""
+def vid_spec(t, notes, why):
+    """one of Flussonic's video tracks as ours: "[SIZE:]CODEC:RATE", or None with the reason in why"""
+    codec = {"hevc": "hevc", "h265": "hevc", "h264": "h264", None: "h264"}.get(t.get("vcodec"))
+    if not codec:
+        why.append(f"a video codec this script does not know ({t.get('vcodec')})")
+        return None
+    # Flussonic's size: WxH[:fit|:scale|:crop][:#background]. With one side
+    # -1 the picture keeps its shape anyway; a full box with "fit" is ours too.
+    size = None
+    if t.get("size"):
+        parts = t["size"].split(":")
+        size = parts[0]
+        mode = [x for x in parts[1:] if not x.startswith("#")]
+        if "fit" in mode and "-1" not in size.split("x"):
+            size += ":fit"
+        for x in mode:
+            if x != "fit":
+                notes.append(f"size option not carried over: {x}")
+    for k, v in t.items():
+        if k not in ("vb", "vcodec", "size"):
+            n = f"video option not carried over: {k}={v}"
+            if n not in notes:
+                notes.append(n)
+    return ":".join(x for x in (size, codec, t["vb"]) if x)
+
+def plan(name, lines, streams, relax=()):
+    """(channel config, outputs, notes) or (None, None, [why not]). relax: what a stage of a chain
+    (--chain) may be that a stream moved alone may not: "readers" (another stream reads it), "nopush",
+    "ladder" (several renditions), "local" (its input is a Flussonic stream: left for the caller to set)."""
     conf, outs, notes, why = {"enabled": False}, [], [], []
     inputs, tracks, glob, left = [], [], {}, []
     disabled = False
@@ -198,7 +245,7 @@ def plan(name, lines, streams):
     # Its source is another Flussonic stream that only hands its own source on (no re-encoding, no push,
     # no other reader): the two are one channel here, reading that source directly.
     COLLAPSE.pop(name, None)
-    m = LOCAL.match(inputs[0][0]) if len(inputs) == 1 else None
+    m = LOCAL.match(inputs[0][0]) if len(inputs) == 1 and "local" not in relax else None
     if m and m.group(1) in streams:
         ins, no = relay_inputs(m.group(1), name, streams)
         if ins:
@@ -213,6 +260,8 @@ def plan(name, lines, streams):
         url, opts = toks[0], dict(t.partition("=")[::2] for t in toks[1:])
         m = LOCAL.match(url)
         if m and m.group(1) in streams:
+            if "local" in relax:
+                continue
             if not any(m.group(1) in w for w in why):
                 why.append(f"its input is another Flussonic stream ({m.group(1)})")
             continue
@@ -241,39 +290,24 @@ def plan(name, lines, streams):
             conf["backup_inputs"] = urls[1:]
     # who reads this stream inside Flussonic
     readers = enabled_readers(name, streams)
-    if readers:
+    if readers and "readers" not in relax:
         why.append(f"Flussonic's {', '.join(readers)} read{'s' if len(readers) == 1 else ''} it from Flussonic: "
                    "switching it off there would stop " + ("it" if len(readers) == 1 else "them"))
     # outputs
     bad = [o for o in outs if not o.startswith(("udp://", "rtp://"))]
     if bad:
         why.append("it pushes to something other than UDP (" + ", ".join(o.split("://")[0] for o in bad) + ")")
-    if not outs:
+    if not outs and "nopush" not in relax:
         why.append("it pushes nowhere: whatever uses it pulls it from Flussonic" +
                    (f" (move {readers[0]}, which reads it: the two become one channel)" if len(readers) == 1 else ""))
     # video
     real = [t for t in tracks if t["vb"] != "copy"]
-    if len(real) > 1:
+    if len(real) > 1 and "ladder" not in relax:
         why.append(f"it makes {len(real)} video renditions (a ladder)")
-    elif len(real) == 1:
-        t = real[0]
-        codec = {"hevc": "hevc", "h265": "hevc", "h264": "h264", None: "h264"}.get(t.get("vcodec"))
-        if not codec:
-            why.append(f"a video codec this script does not know ({t.get('vcodec')})")
-        else:
-            # Flussonic's size: WxH[:fit|:scale|:crop][:#background]. With one side
-            # -1 the picture keeps its shape anyway; a full box with "fit" is ours too.
-            size = None
-            if t.get("size"):
-                parts = t["size"].split(":")
-                size = parts[0]
-                mode = [x for x in parts[1:] if not x.startswith("#")]
-                if "fit" in mode and "-1" not in size.split("x"):
-                    size += ":fit"
-                for x in mode:
-                    if x != "fit":
-                        notes.append(f"size option not carried over: {x}")
-            conf["video"] = [":".join(x for x in (size, codec, t["vb"]) if x)]
+    elif real:
+        specs = [vid_spec(t, notes, why) for t in real]
+        if all(specs):
+            conf["video"] = specs
         if glob.get("hw") == "nvenc":
             conf["gpu"] = int(glob.get("deviceid", "0")) if glob.get("deviceid", "0").isdigit() else 0
         elif glob.get("hw") in (None, "cpu"):
@@ -281,9 +315,6 @@ def plan(name, lines, streams):
             conf["decoder"] = "cpu"
         else:
             why.append(f"a kind of encoder this script does not know (hw={glob.get('hw')})")
-        for k, v in t.items():
-            if k not in ("vb", "vcodec", "size"):
-                notes.append(f"video option not carried over: {k}={v}")
     # audio
     ab, ac = glob.get("ab"), glob.get("acodec")
     if ab and ab != "copy":
@@ -320,12 +351,99 @@ if listing:
     say(f"{ok} can be moved by this script, {no} cannot (yet)")
     raise SystemExit(0)
 
+# ---- chains: a stream, the ladder made from it, and the hotel version made from the ladder ----
+ABR_BLOCK = os.environ.get("ABR_BLOCK", "224.200.1")
+ABR_PORT = int(os.environ.get("ABR_PORT", "5000"))
+
+def is_off(name):
+    return any(l.split()[:1] == ["disabled"] and l.strip() != "disabled false" for l in streams[name])
+
+def src_of(name):
+    """the Flussonic stream this one reads, when that is its only input"""
+    ins = [l.split()[1] for l in streams[name] if l.startswith(("input ", "url "))]
+    m = LOCAL.match(ins[0]) if len(ins) == 1 else None
+    return m.group(1) if m and m.group(1) in streams else None
+
+def chain_of(name):
+    """(base, ladder, hotel) for any of the three names, or (None, why)"""
+    top = name
+    while src_of(top):
+        top = src_of(top)
+    r1 = enabled_readers(top, streams)
+    if len(r1) != 1:
+        return None, (f"{top} is read by {', '.join(r1)}: not one ladder" if r1 else f"nothing in Flussonic reads {top}: not a chain")
+    r2 = enabled_readers(r1[0], streams)
+    if len(r2) != 1:
+        return None, (f"{r1[0]} is read by {', '.join(r2)}: not one hotel version" if r2 else f"nothing reads {r1[0]}: a ladder without a hotel version")
+    if enabled_readers(r2[0], streams):
+        return None, f"{r2[0]} is read by yet another stream"
+    if src_of(r1[0]) != top or src_of(r2[0]) != r1[0]:
+        return None, "its stages have more than one input"
+    return (top, r1[0], r2[0]), None
+
+def chain_plan(name):
+    """what the three become here, or (None, [why not])"""
+    names3, no = chain_of(name)
+    if not names3:
+        return None, [no]
+    b, l, h = names3
+    why = [f"{n} is switched off in Flussonic" for n in names3 if is_off(n)]
+    if why:
+        return None, why
+    cb, ob, nb = plan(b, streams[b], streams, relax=("readers", "nopush"))
+    cl, ol, nl = plan(l, streams[l], streams, relax=("readers", "nopush", "local", "ladder"))
+    ch, oh, nh = plan(h, streams[h], streams, relax=("local",))
+    for n, c, notes in ((b, cb, nb), (l, cl, nl), (h, ch, nh)):
+        if not c:
+            why += [f"{n}: {w}" for w in notes]
+    if why:
+        return None, why
+    if cb.get("video"):
+        why.append(f"{b} re-encodes the picture itself, before the ladder (a later step)")
+    if any(x.startswith("srt_play") for x in streams[b] + streams[l] + streams[h]):
+        why.append("it serves SRT to callers itself (srt_play: a later step)")
+    if ol:
+        why.append(f"{l} pushes its ladder somewhere itself ({ol[0]['url'].split('://')[0]}: a later step)")
+    if not cl.get("video"):
+        why.append(f"{l} does not re-encode: not a ladder")
+    if why:
+        return None, why
+    # the ladder reads the source itself, with what the first stage did to the sound
+    for k in ("input", "backup_inputs", "program", "pids"):
+        if k in cb:
+            cl[k] = cb[k]
+    if not cl.get("audio") and cb.get("audio"):
+        cl["audio"] = cb["audio"]
+    ch["input"] = f"http://127.0.0.1:{cfg.get('port', 8550)}/{l}/mpegts"
+    ch.pop("pids", None)
+    notes = [f"{n}: {x}" for n, ns in ((b, nb), (l, nl), (h, nh)) for x in ns
+             if not x.startswith("not carried over: cluster_ingest") and not x.startswith("not carried over: epg")]
+    return {"b": b, "l": l, "h": h, "cb": cb, "ob": ob, "cl": cl, "ch": ch, "oh": oh, "notes": notes}, None
+
+if chain_list:
+    seen, ok, no = set(), 0, 0
+    say(f"chains in {fconf} (a stream, its ladder, the hotel version of the ladder)")
+    for name in sorted(streams):
+        if src_of(name) or not enabled_readers(name, streams) or is_off(name):
+            continue
+        c, why = chain_plan(name)
+        if c:
+            ok += 1
+            note(f"{name:20} can be moved: {c['l']} {len(c["cl"]["video"])} rendition(s)" +
+                 (f" on card {c['cl']['gpu']}" if "gpu" in c["cl"] else " on the CPU") + f", {c['h']} -> {c['oh'][0]['url']}" +
+                 ("" if c["ob"] else f"; {name} itself sends nowhere and is not needed here"))
+        else:
+            no += 1
+            note(f"{name:20} not yet: {'; '.join(why)}")
+    say(f"{ok} chain(s) can be moved with --chain, {no} cannot (yet)")
+    raise SystemExit(0)
+
 if not names:
     raise SystemExit("usage: flussonic-channel.sh --list | NAME [NAME..] [--start]")
 
 have = {c["name"] for c in api("/api/channels")["channels"]}
 done = []
-for name in names:
+for name in ([] if chain_mode else names):
     say(name)
     if name not in streams:
         note(f"Flussonic's config has no stream of that name ({fconf}). Nothing done.")
@@ -375,7 +493,7 @@ for name in names:
     note("created, switched off")
     done.append(name)
 
-if not done:
+if not done and not chain_mode:
     raise SystemExit(0 if dry else 1)
 
 # ---- --move: one channel at a time, Flussonic's stream off, ours on, checked ----
@@ -485,6 +603,200 @@ def check(name, conf, out_url):
         ", ".join(f"{x['pid']} {x.get('codec') or x.get('kind')} {x.get('bitrate', 0) / 1000:.0f} kb/s" for x in pg["streams"]),
         (pg.get("bitrate") or 0) / 1e6)
     return None
+
+# ---- --chain: the three stages of a channel moved together ----
+def out_dev(url):
+    """the interface this server sends that address out of (None: cannot tell)"""
+    m = re.match(r"\w+://@?([\d.]+)", url)
+    if not m:
+        return None
+    try:
+        p = subprocess.run(["ip", "-o", "route", "get", m.group(1)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"\bdev\s+(\S+)", p.stdout)
+    return m.group(1) if m else None
+
+def abr_address(name, like):
+    """the ladder's own multicast address: one a channel, the same port on all (kept in a file)"""
+    path = os.path.join(state_dir, "abr-addresses.json")
+    try:
+        book = json.load(open(path))
+    except (OSError, ValueError):
+        book = {}
+    book.update(abr_address.dry)
+    used = set(book.values())
+    for f in os.listdir(chdir):
+        if f.endswith(".outputs.json"):
+            try:
+                used |= {int(x) for x in re.findall(re.escape(ABR_BLOCK) + r"\.(\d+)\b", open(os.path.join(chdir, f)).read())}
+            except OSError:
+                pass
+    n = book.get(name) or next((i for i in range(1, 255) if i not in used), None)
+    if n is None:
+        raise SystemExit(f"ERROR: no address left in {ABR_BLOCK}.x")
+    abr_address.dry[name] = n
+    if book.get(name) != n and not dry:
+        book[name] = n
+        os.makedirs(state_dir, exist_ok=True)
+        json.dump(book, open(path, "w"), indent=1, sort_keys=True)
+    dev = os.environ.get("ABR_IFACE") or out_dev(like)
+    return f"udp://{ABR_BLOCK}.{n}:{ABR_PORT}" + (f"?iface={dev}" if dev else "")
+
+abr_address.dry = {}
+
+def put_channel(name, conf, outs):
+    if name in have:
+        st = chan(name)
+        if (st.get("config") or {}).get("enabled", True):
+            raise SystemExit(f"ERROR: caricoder3 already has a channel {name} that is switched on: nothing changed")
+    with open(os.path.join(chdir, name + ".outputs.json"), "w") as f:
+        json.dump({"outputs": outs}, f, indent=2)
+    api(f"/api/channels/{name}", "PUT", dict(conf, enabled=False))
+    have.add(name)
+
+def settled(fn, secs):
+    """None when fn() finds nothing wrong twice running within secs, else what was wrong last"""
+    bad, good, t0 = "not checked", 0, time.time()
+    time.sleep(3)
+    while time.time() - t0 < secs and good < 2:
+        bad = fn()
+        good = 0 if bad else good + 1
+        if bad:
+            time.sleep(2)
+    return None if good >= 2 else bad
+
+def check_ladder(name, conf, url):
+    st = chan(name)
+    if st.get("state") != "running":
+        return f"the channel is {st.get('state')}" + (f" ({st['why']})" if st.get("why") else "")
+    j = probe(url, 5)
+    progs = [g for g in j.get("programs", []) if g.get("streams")]
+    if not j.get("ok") or not progs:
+        return f"nothing usable at {url} ({j.get('error') or 'no programme'})"
+    vids = [x for g in progs for x in g["streams"] if x.get("kind") == "video"]
+    if len(vids) != len(conf["video"]):
+        return f"{len(vids)} rendition(s) at {url}, {len(conf['video'])} wanted"
+    for g in progs:
+        for x in g["streams"]:
+            if x.get("kind") in ("video", "audio") and not x.get("bitrate"):
+                return f"no data on PID {x['pid']} ({x['kind']}) of program {g.get('number')}"
+            if x.get("cc_errors"):
+                return f"{x['cc_errors']} CC errors on PID {x['pid']} in {j.get('seconds')} s"
+    top = next((g for g in progs if g.get("number") == conf.get("program")), progs[0])
+    check_ladder.top = top.get("number")
+    check_ladder.last = "; ".join("program %s %s %.0f kb/s" % (
+        g.get("number"), next((f"{x['width']}x{x['height']}" for x in g["streams"] if x.get("width")), "video"),
+        sum(x.get("bitrate", 0) for x in g["streams"] if x.get("kind") == "video") / 1000) for g in progs)
+    return None
+
+if chain_mode:
+    if not os.path.exists(pids_script):
+        raise SystemExit(f"ERROR: {pids_script} is not there. Run the caricoder3 installer, then this again.")
+    backup, moved, table = None, [], []
+    for name in names:
+        say(f"{name}: the chain")
+        if name not in streams:
+            raise SystemExit(f"ERROR: Flussonic's config has no stream {name} ({fconf}). Stopped here.")
+        c, why = chain_plan(name)
+        if not c:
+            note("NOT moved: " + "; ".join(why))
+            say(f"stopped at {name}. Moved and checked: {', '.join(moved) or 'none'}")
+            raise SystemExit(1)
+        b, l, h = c["b"], c["l"], c["h"]
+        l_url = abr_address(l, c["oh"][0]["url"])
+        note(f"{b:22} " + (f"audio {c['cb']['audio'][0] if c['cb'].get('audio') else 'copied'}, picture copied -> " +
+                            ", ".join(o["url"] for o in c["ob"]) if c["ob"] else "sends nowhere itself: not needed here, switched off with the others"))
+        note(f"{l:22} {', '.join(c['cl']['video'])}" + (f" on card {c['cl']['gpu']}" if "gpu" in c["cl"] else " on the CPU") +
+             f", audio {c['cl']['audio'][0] if c['cl'].get('audio') else 'copied'} -> {l_url}")
+        note(f"{'':22} source {c['cl']['input']}" + (f", program {c['cl']['program']}" if c["cl"].get("program") else ""))
+        note(f"{h:22} the ladder's first rendition, audio {c['ch']['audio'][0] if c['ch'].get('audio') else 'copied'} -> " +
+             ", ".join(o["url"] for o in c["oh"]))
+        for n in c["notes"]:
+            note(f"note     {n}")
+        if dry:
+            note("DRY RUN: nothing created, Flussonic left as it is")
+            continue
+        for n in ([b] if c["ob"] else []) + [h]:
+            if not flussonic_sends(n):
+                raise SystemExit(f"ERROR: Flussonic does not send {n} right now: its identifiers cannot be read. Nothing changed. Stopped here.")
+        # 1. the channels, switched off; the first stage's identifiers from what Flussonic sends
+        if c["ob"]:
+            put_channel(b, c["cb"], c["ob"])
+            run_pids([b], ref_url=c["ob"][0]["url"])
+            if not (chan(b).get("config") or {}).get("pmt_pid"):
+                raise SystemExit(f"ERROR: {b}: its identifiers could not be copied (the reason is above). Flussonic left as it is. Stopped here.")
+        put_channel(l, c["cl"], [{"id": "out1", "url": l_url}])
+        put_channel(h, c["ch"], c["oh"])
+
+        def undo(flussonic=None):
+            for n in (h, l, b):
+                if n in have:
+                    api(f"/api/channels/{n}", "PUT", dict(chan(n).get("config") or {}, enabled=False))
+            if flussonic:
+                for n, old in flussonic.items():
+                    set_disabled(n, old)
+                reload_flussonic()
+                note("put back: the three streams are on again in Flussonic, the channels here are off")
+            else:
+                note("the channels here are switched off again; Flussonic was not touched")
+            say(f"stopped at {name}. Moved and checked: {', '.join(moved) or 'none'}")
+            raise SystemExit(1)
+
+        # 2. the ladder, on its own address, while Flussonic still does everything
+        api(f"/api/channels/{l}", "PUT", dict(c["cl"], enabled=True))
+        note(f"{l}: started beside Flussonic's (its address is its own)")
+        bad = settled(lambda: check_ladder(l, c["cl"], l_url), 60)
+        if bad:
+            note(f"WRONG: {l}: {bad}")
+            undo()
+        note(f"{l}: checked at {l_url}: {check_ladder.last}")
+        # 3. the hotel version: reads the ladder's first rendition; its identifiers from what Flussonic sends
+        api(f"/api/channels/{h}", "PUT", dict(c["ch"], program=check_ladder.top, enabled=False))
+        run_pids([h], ref_url=c["oh"][0]["url"])
+        conf_h = chan(h).get("config") or {}
+        if not conf_h.get("pmt_pid"):
+            note(f"WRONG: {h}: its identifiers could not be copied (the reason is above)")
+            undo()
+        conf_b = (chan(b).get("config") or {}) if c["ob"] else None
+        # 4. Flussonic's three off, ours on
+        if backup is None:
+            backup = fconf + time.strftime(".cc3-%Y%m%d-%H%M%S")
+            shutil.copy2(fconf, backup)
+            note(f"Flussonic's config copied to {backup}")
+        was = {n: set_disabled(n, "disabled;") for n in (b, l, h)}
+        reload_flussonic()
+        t0 = time.time()
+        while (flussonic_sends(h) or flussonic_sends(b)) and time.time() - t0 < 20:
+            time.sleep(1)
+        if flussonic_sends(h) or flussonic_sends(b):
+            note("WRONG: Flussonic still sends 20 s after its config was changed and reloaded")
+            undo(was)
+        note(f"Flussonic's {b}, {l} and {h} are off ({time.time() - t0:.0f} s)")
+        if conf_b:
+            api(f"/api/channels/{b}", "PUT", dict(conf_b, enabled=True))
+        api(f"/api/channels/{h}", "PUT", dict(conf_h, enabled=True))
+        note(f"switched on: {', '.join(([b] if conf_b else []) + [h])}")
+        for n, cf, url in ([(b, conf_b, c["ob"][0]["url"])] if conf_b else []) + [(h, conf_h, c["oh"][0]["url"])]:
+            bad = settled(lambda: check(n, cf, url), 45)
+            if bad:
+                note(f"WRONG: {n}: {bad}")
+                undo(was)
+            note(f"{n}: checked at {url}: {check.last}")
+        bad = check_ladder(l, c["cl"], l_url)
+        if bad:
+            note(f"WRONG: {l}: {bad}")
+            undo(was)
+        moved.append(name)
+        table.append((l, l_url.split("?")[0], len(c["cl"]["video"])))
+    if dry:
+        raise SystemExit(0)
+    say(f"moved and checked: {', '.join(moved) or 'none'}")
+    for l, url, n in table:
+        note(f"ladder {l:22} {url}   {n} renditions, one program each")
+    if backup:
+        say(f"Flussonic's config before this: {backup}")
+    raise SystemExit(0)
 
 if udp_ids:
     try:
