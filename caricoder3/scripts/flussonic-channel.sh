@@ -429,7 +429,7 @@ if chain_list:
         c, why = chain_plan(name)
         if c:
             ok += 1
-            note(f"{name:20} can be moved: {c['l']} {len(c["cl"]["video"])} rendition(s)" +
+            note(f"{name:20} can be moved: {c['l']} {len(c['cl']['video'])} rendition(s)" +
                  (f" on card {c['cl']['gpu']}" if "gpu" in c["cl"] else " on the CPU") + f", {c['h']} -> {c['oh'][0]['url']}" +
                  ("" if c["ob"] else f"; {name} itself sends nowhere and is not needed here"))
         else:
