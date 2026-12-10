@@ -704,6 +704,26 @@ if chain_mode:
             say(f"stopped at {name}. Moved and checked: {', '.join(moved) or 'none'}")
             raise SystemExit(1)
         b, l, h = c["b"], c["l"], c["h"]
+        # Flussonic's ac=N (so many audio channels): nothing to do when the source has no more than N;
+        # with more, this is not moved, since nothing here folds them down the way Flussonic did
+        want_ch = next((int(m.group(1)) for x in c["notes"] if (m := re.search(r"not carried over: ac=(\d+)$", x))), None)
+        if want_ch:
+            j = probe(c["cl"]["input"], 4)
+            progs = [g for g in j.get("programs", []) if g.get("streams")]
+            pg = next((g for g in progs if g.get("number") == c["cl"].get("program")), progs[0] if progs else None)
+            chans_in = [x.get("channels") for x in (pg or {}).get("streams", []) if x.get("kind") == "audio"]
+            if not chans_in or not all(chans_in):
+                note(f"NOT moved: Flussonic makes its sound {want_ch} channel(s) (ac={want_ch}) and the source's sound could not be read to see "
+                     f"whether that matters ({j.get('error') or 'no channel count'})")
+                say(f"stopped at {name}. Moved and checked: {', '.join(moved) or 'none'}")
+                raise SystemExit(1)
+            if max(chans_in) > want_ch:
+                note(f"NOT moved: Flussonic folds its sound down to {want_ch} channel(s) (ac={want_ch}); the source has {max(chans_in)}, "
+                     "and that is not done here yet (a later step)")
+                say(f"stopped at {name}. Moved and checked: {', '.join(moved) or 'none'}")
+                raise SystemExit(1)
+            c["notes"] = [x for x in c["notes"] if not re.search(r"not carried over: ac=\d+$", x)]
+            c["notes"].append(f"{b}: ac={want_ch} needs nothing here: the source's sound has {max(chans_in)} channel(s) already")
         l_url = abr_address(l, c["oh"][0]["url"])
         note(f"{b:22} " + (f"audio {c['cb']['audio'][0] if c['cb'].get('audio') else 'copied'}, picture copied -> " +
                             ", ".join(o["url"] for o in c["ob"]) if c["ob"] else "sends nowhere itself: not needed here, switched off with the others"))
