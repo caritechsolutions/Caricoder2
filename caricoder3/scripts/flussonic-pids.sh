@@ -159,7 +159,17 @@ for ch in chans:
         continue
     sj, sprogs = sr
     want = conf.get("program") or 0
-    sp = next((g for g in sprogs if g.get("number") == want), sprogs[0])
+    sp = next((g for g in sprogs if g.get("number") == want), None)
+    if want and not sp:
+        # a multiplex of many programs: this one's PMT did not come by in the time listened. Once more,
+        # then it is said; never another program in its place.
+        sr2, _ = probe(inp)
+        sp = next((g for g in (sr2[1] if sr2 else []) if g.get("number") == want), None)
+        if not sp:
+            note(f"program {want} was not found in the source in two listens of {probe_s} s ({inp}; there: "
+                 f"{', '.join(str(g.get('number')) for g in sprogs)}). Left as it was.")
+            continue
+    sp = sp or sprogs[0]
     keep = set(conf.get("pids") or [])
     drop0 = set(conf.get("drop") or [])
     src = [x for x in sp["streams"] if (not keep or x["pid"] in keep) and x["pid"] not in drop0]
