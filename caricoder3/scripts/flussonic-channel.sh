@@ -255,7 +255,12 @@ def plan(name, lines, streams, relax=()):
                          f"directly, and {m.group(1)} is switched off with it")
         else:
             why.append(no)
-    urls = []
+    # Flussonic takes the source with the lowest priority= number first (1 before 2); without the
+    # option on every source, the order they are written in
+    pri = [next((t.partition("=")[2] for t in toks[1:] if t.startswith("priority=")), "") for toks in inputs]
+    if len(inputs) > 1 and all(x.isdigit() for x in pri):
+        inputs = [toks for _, _, toks in sorted((int(x), i, toks) for i, (x, toks) in enumerate(zip(pri, inputs)))]
+    urls, first_sel = [], None
     for toks in inputs:
         url, opts = toks[0], dict(t.partition("=")[::2] for t in toks[1:])
         m = LOCAL.match(url)
@@ -272,7 +277,16 @@ def plan(name, lines, streams, relax=()):
             why.append(f"a DASH input ({url.split('?')[0][:60]})")
             continue
         url = url.replace("mpts-udp://", "udp://", 1)
+        sel = (opts.get("programs") or "", opts.get("pids") or "")
+        if urls and sel != first_sel:
+            # a standby source here is read with the first one's program and PIDs: one that needs its
+            # own would give nothing when it was needed
+            notes.append(f"standby source not carried over: {url.split('?')[0]}" +
+                         (f" program {sel[0]}" if sel[0] else "") + (f" PIDs {sel[1]}" if sel[1] else "") +
+                         " (a standby with its own program or PIDs cannot be set here yet)")
+            continue
         if not urls:
+            first_sel = sel
             if opts.get("programs"):
                 if "," in opts["programs"]:
                     why.append(f"several programs from one input ({opts['programs']})")
@@ -710,7 +724,10 @@ if chain_mode:
         if want_ch:
             j = probe(c["cl"]["input"], 4)
             progs = [g for g in j.get("programs", []) if g.get("streams")]
-            pg = next((g for g in progs if g.get("number") == c["cl"].get("program")), progs[0] if progs else None)
+            pg = next((g for g in progs if g.get("number") == c["cl"].get("program")),
+                      progs[0] if progs and not c["cl"].get("program") else None)
+            if progs and not pg:
+                j = {"error": f"program {c['cl']['program']} is not in {c['cl']['input']} right now"}
             chans_in = [x.get("channels") for x in (pg or {}).get("streams", []) if x.get("kind") == "audio"]
             if not chans_in or not all(chans_in):
                 note(f"NOT moved: Flussonic makes its sound {want_ch} channel(s) (ac={want_ch}) and the source's sound could not be read to see "
